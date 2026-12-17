@@ -9,7 +9,8 @@ import type {
   ObjectionSeverity,
   SpaceSummaryDto,
 } from "../../api/types.ts";
-import { Badge, Button, Input } from "../ui/Primitives.tsx";
+import { SYZ_GLOSSARY } from "../../lib/glossary.ts";
+import { Badge, Button, HelpTip, Input } from "../ui/Primitives.tsx";
 
 export function ObjectionDrawer({
   space,
@@ -156,7 +157,10 @@ export function ObjectionDrawer({
       <div className="flex h-full w-full max-w-md flex-col border-l border-syz-border bg-syz-surface">
         <div className="flex items-center justify-between border-b border-syz-border px-4 py-3">
           <div className="min-w-0">
-            <h2 className="truncate text-sm font-semibold">Questions & Objections</h2>
+            <h2 className="flex items-center gap-1.5 text-sm font-semibold">
+              <span className="truncate">Questions & Objections</span>
+              <HelpTip content={SYZ_GLOSSARY.objections} label="About Questions and Objections" />
+            </h2>
             <p className="truncate text-xs text-syz-muted">TO: {goalTitle}</p>
           </div>
           <Button variant="ghost" className="px-2" onClick={onClose} aria-label="Close drawer">
@@ -187,16 +191,19 @@ export function ObjectionDrawer({
                   <option value="concern">Concern (non-blocking)</option>
                   <option value="paramount_blocking">Paramount Objection (blocks)</option>
                 </select>
-                <select
-                  value={category}
-                  onChange={(e) => setCategory(e.target.value as ObjectionCategory)}
-                  className="rounded-lg border border-syz-border bg-syz-surface px-2.5 py-1.5 text-xs"
-                  aria-label="Category"
-                >
-                  <option value="local">Local → Crew</option>
-                  <option value="technical">Technical → CoP</option>
-                  <option value="strategic">Strategic → Council</option>
-                </select>
+                <div className="flex items-center gap-1">
+                  <select
+                    value={category}
+                    onChange={(e) => setCategory(e.target.value as ObjectionCategory)}
+                    className="min-w-0 flex-1 rounded-lg border border-syz-border bg-syz-surface px-2.5 py-1.5 text-xs"
+                    aria-label="Category"
+                  >
+                    <option value="local">Local → Crew</option>
+                    <option value="technical">Technical → CoP</option>
+                    <option value="strategic">Strategic → Council</option>
+                  </select>
+                  <HelpTip content={SYZ_GLOSSARY.objectionCategory} label="About category routing" />
+                </div>
               </div>
               <textarea
                 value={rationale}

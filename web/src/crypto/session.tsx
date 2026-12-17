@@ -31,6 +31,7 @@ import {
 } from "react";
 import { api, ApiClientError } from "../api/client.ts";
 import type { AuthMeDto, KeyEnvelopeDto } from "../api/types.ts";
+import { clearAllOnboardingState } from "../lib/onboarding.ts";
 
 const IDLE_LOCK_MS = 15 * 60 * 1000; // 15 minutes
 
@@ -138,6 +139,7 @@ export function VaultProvider({ children }: { children: ReactNode }) {
       // Proceed with local wipe even if offline
     }
     clearVolatileKeys();
+    clearAllOnboardingState();
     try {
       await cacheRef.current.wipeAll();
     } catch {

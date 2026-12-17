@@ -32,7 +32,7 @@ import {
 } from "../../domain/graph-state.ts";
 import { SYZ_GLOSSARY } from "../../lib/glossary.ts";
 import { detectPossibleSecret } from "../../lib/secret-guard.ts";
-import { Badge, Button, Card, InfoTip, Input } from "../ui/Primitives.tsx";
+import { Badge, Button, Card, HelpTip, Input } from "../ui/Primitives.tsx";
 
 const ACCESS_TAG_PRESETS = ["remote / async", "in-person", "needs car", "low energy", "physical lifting"];
 
@@ -206,19 +206,25 @@ export function NodeFocusView({
               <Badge tone="magenta">{goal.open_objection_count}</Badge>
             )}
           </Button>
-          <Button
-            variant="secondary"
-            className="px-2.5 py-1.5 text-xs"
-            disabled={isOffline}
-            onClick={onOpenClone}
-          >
-            <Copy className="h-3.5 w-3.5" />
-            Clone
-          </Button>
-          <Button variant="secondary" className="px-2.5 py-1.5 text-xs" onClick={onExportPattern}>
-            <Download className="h-3.5 w-3.5" />
-            Export pattern
-          </Button>
+          <div className="inline-flex items-center gap-1">
+            <Button
+              variant="secondary"
+              className="px-2.5 py-1.5 text-xs"
+              disabled={isOffline}
+              onClick={onOpenClone}
+            >
+              <Copy className="h-3.5 w-3.5" />
+              Clone
+            </Button>
+            <HelpTip content={SYZ_GLOSSARY.cloneSubgraph} label="About Clone" />
+          </div>
+          <div className="inline-flex items-center gap-1">
+            <Button variant="secondary" className="px-2.5 py-1.5 text-xs" onClick={onExportPattern}>
+              <Download className="h-3.5 w-3.5" />
+              Export pattern
+            </Button>
+            <HelpTip content={SYZ_GLOSSARY.exportPattern} label="About Export pattern" />
+          </div>
         </div>
       </div>
 
@@ -231,8 +237,9 @@ export function NodeFocusView({
       <div className="grid gap-4 lg:grid-cols-12">
         {/* LEFT: UPSTREAM */}
         <div className="space-y-3 lg:col-span-3">
-          <h2 className="text-xs font-semibold uppercase tracking-wider text-syz-muted">
-            Upstream ({upstreamGoalIds.size + anonymousStubs.length})
+          <h2 className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-syz-muted">
+            <span>Upstream ({upstreamGoalIds.size + anonymousStubs.length})</span>
+            <HelpTip content={SYZ_GLOSSARY.upstream} label="About upstream dependencies" />
           </h2>
           {Array.from(upstreamGoalIds).map((uid) => {
             const ug = graph.goalsById.get(uid);
@@ -295,12 +302,25 @@ export function NodeFocusView({
           <div className="space-y-2">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex flex-wrap items-center gap-1.5">
-                <InfoTip content={SYZ_GLOSSARY.TO}>
-                  <span>
-                    <Badge tone="cyan">TO</Badge>
-                  </span>
-                </InfoTip>
-                <Badge tone="neutral">{statusDisplayLabel(goal.status)}</Badge>
+                <span className="inline-flex items-center gap-1">
+                  <Badge tone="cyan">TO</Badge>
+                  <HelpTip content={SYZ_GLOSSARY.TO} label="About TO goals" />
+                </span>
+                <span className="inline-flex items-center gap-1">
+                  <Badge tone="neutral">{statusDisplayLabel(goal.status)}</Badge>
+                  <HelpTip
+                    content={
+                      goal.status === "draft"
+                        ? SYZ_GLOSSARY.exploring
+                        : goal.status === "active"
+                          ? SYZ_GLOSSARY.executing
+                          : goal.status === "completed"
+                            ? SYZ_GLOSSARY.completed
+                            : SYZ_GLOSSARY.hibernating
+                    }
+                    label="About goal status"
+                  />
+                </span>
                 <Badge tone={rl.tone}>{rl.text}</Badge>
                 {goal.visibility !== "space" && (
                   <Badge tone="magenta">
@@ -316,17 +336,20 @@ export function NodeFocusView({
                 )}
               </div>
               {canEdit && (
-                <select
-                  value={goal.urgency}
-                  disabled={busy || isOffline}
-                  onChange={(e) => void run(() => onChangeUrgency(e.target.value as UrgencyLevel))}
-                  className="rounded-lg border border-syz-border bg-syz-bg px-2 py-1 text-[11px]"
-                  aria-label="Urgency"
-                >
-                  <option value="normal">Normal (72h)</option>
-                  <option value="time_sensitive">Time-sensitive (48h)</option>
-                  <option value="urgent">Urgent (24h / fast dissent)</option>
-                </select>
+                <div className="inline-flex items-center gap-1">
+                  <select
+                    value={goal.urgency}
+                    disabled={busy || isOffline}
+                    onChange={(e) => void run(() => onChangeUrgency(e.target.value as UrgencyLevel))}
+                    className="rounded-lg border border-syz-border bg-syz-bg px-2 py-1 text-[11px]"
+                    aria-label="Urgency"
+                  >
+                    <option value="normal">Normal (72h)</option>
+                    <option value="time_sensitive">Time-sensitive (48h)</option>
+                    <option value="urgent">Urgent (24h / fast dissent)</option>
+                  </select>
+                  <HelpTip content={SYZ_GLOSSARY.urgency} label="About urgency timeboxes" />
+                </div>
               )}
             </div>
 
@@ -383,12 +406,15 @@ export function NodeFocusView({
           </div>
 
           <div className="space-y-3 border-t border-syz-border pt-4">
-            <div className="flex items-center gap-2">
-              <InfoTip content={SYZ_GLOSSARY.BY}>
-                <span className="cursor-help text-xs font-semibold uppercase tracking-wider text-syz-muted">
-                  BY — Methods ({methods.length})
-                </span>
-              </InfoTip>
+            <div className="flex items-center gap-1.5">
+              <span className="text-xs font-semibold uppercase tracking-wider text-syz-muted">
+                BY — Methods ({methods.length})
+              </span>
+              <HelpTip content={SYZ_GLOSSARY.BY} label="About BY methods" />
+              <span className="ml-auto inline-flex items-center gap-1 text-[11px] text-syz-muted">
+                <span>USING</span>
+                <HelpTip content={SYZ_GLOSSARY.USING} label="About USING inputs" />
+              </span>
             </div>
 
             {methods.map((m) => {
@@ -512,35 +538,41 @@ export function NodeFocusView({
                               </button>
                             )}
                             {canEdit && !r.is_shared && (
-                              <button
-                                type="button"
-                                disabled={busy || isOffline}
-                                onClick={() => {
-                                  if (
-                                    window.confirm(
-                                      "Share this resource with the entire space? Its title and notes will be re-encrypted under the Space Key."
-                                    )
-                                  ) {
-                                    void run(() => onShareResource(r.id, r.version));
-                                  }
-                                }}
-                                className="inline-flex items-center gap-0.5 rounded border border-syz-border px-1.5 py-0.5 text-[10px] text-syz-amber hover:border-syz-amber"
-                              >
-                                <Share2 className="h-2.5 w-2.5" />
-                                Share
-                              </button>
+                              <span className="inline-flex items-center gap-0.5">
+                                <button
+                                  type="button"
+                                  disabled={busy || isOffline}
+                                  onClick={() => {
+                                    if (
+                                      window.confirm(
+                                        "Share this resource with the entire space? Its title and notes will be re-encrypted under the Space Key."
+                                      )
+                                    ) {
+                                      void run(() => onShareResource(r.id, r.version));
+                                    }
+                                  }}
+                                  className="inline-flex items-center gap-0.5 rounded border border-syz-border px-1.5 py-0.5 text-[10px] text-syz-amber hover:border-syz-amber"
+                                >
+                                  <Share2 className="h-2.5 w-2.5" />
+                                  Share
+                                </button>
+                                <HelpTip content={SYZ_GLOSSARY.shareResource} label="About sharing a USING item" />
+                              </span>
                             )}
                             {canEdit && !r.produced_by_goal_id && r.status !== "available" && (
-                              <button
-                                type="button"
-                                disabled={busy || isOffline}
-                                onClick={() =>
-                                  run(() => onPromoteResource(r.id, `Obtain: ${r.payload.title}`))
-                                }
-                                className="rounded border border-syz-cyan/60 px-1.5 py-0.5 text-[10px] text-syz-cyan hover:bg-syz-cyan/15"
-                              >
-                                Turn into TO
-                              </button>
+                              <span className="inline-flex items-center gap-0.5">
+                                <button
+                                  type="button"
+                                  disabled={busy || isOffline}
+                                  onClick={() =>
+                                    run(() => onPromoteResource(r.id, `Obtain: ${r.payload.title}`))
+                                  }
+                                  className="rounded border border-syz-cyan/60 px-1.5 py-0.5 text-[10px] text-syz-cyan hover:bg-syz-cyan/15"
+                                >
+                                  Turn into TO
+                                </button>
+                                <HelpTip content={SYZ_GLOSSARY.promoteResource} label="About Turn into TO" />
+                              </span>
                             )}
                             {r.produced_by_goal_id && (
                               <button
@@ -601,6 +633,7 @@ export function NodeFocusView({
                             className="accent-syz-cyan"
                           />
                           No resource needed
+                          <HelpTip content={SYZ_GLOSSARY.noResourceNeeded} label="About No resource needed" />
                         </label>
                       </div>
                     )}
@@ -665,6 +698,13 @@ export function NodeFocusView({
               );
             })}
 
+            {canEdit && goal.status === "draft" && methods.length === 0 && (
+              <p className="text-[11px] text-syz-muted">
+                Add a <strong>BY</strong> step below and a <strong>USING</strong> input (or check{" "}
+                <strong>No resource needed</strong>) to enable <strong>Publish to Executing</strong>.
+              </p>
+            )}
+
             {canEdit && (
               <form
                 onSubmit={handleAddMethod}
@@ -726,6 +766,7 @@ export function NodeFocusView({
                       className="accent-syz-cyan"
                     />
                     No resource needed
+                    <HelpTip content={SYZ_GLOSSARY.noResourceNeeded} label="About No resource needed" />
                   </label>
                 </div>
                 <Button type="submit" variant="secondary" className="px-3 py-1.5 text-xs" disabled={busy || isOffline}>
@@ -748,23 +789,26 @@ export function NodeFocusView({
                 Delete (undoable)
               </Button>
               {canShred && (
-                <Button
-                  variant="ghost"
-                  className="px-2.5 py-1 text-xs text-syz-magenta"
-                  disabled={busy || isOffline}
-                  onClick={() => {
-                    if (
-                      window.confirm(
-                        "Permanently shred this goal and its unshared local resources? This cannot be undone."
-                      )
-                    ) {
-                      void run(onShredGoal);
-                    }
-                  }}
-                >
-                  <Flame className="h-3.5 w-3.5" />
-                  Shred now
-                </Button>
+                <div className="inline-flex items-center gap-1">
+                  <Button
+                    variant="ghost"
+                    className="px-2.5 py-1 text-xs text-syz-magenta"
+                    disabled={busy || isOffline}
+                    onClick={() => {
+                      if (
+                        window.confirm(
+                          "Permanently shred this goal and its unshared local resources? This cannot be undone."
+                        )
+                      ) {
+                        void run(onShredGoal);
+                      }
+                    }}
+                  >
+                    <Flame className="h-3.5 w-3.5" />
+                    Shred now
+                  </Button>
+                  <HelpTip content={SYZ_GLOSSARY.shredGoal} label="About Delete vs Shred now" />
+                </div>
               )}
             </div>
           )}
@@ -772,8 +816,9 @@ export function NodeFocusView({
 
         {/* RIGHT: DOWNSTREAM */}
         <div className="space-y-3 lg:col-span-3">
-          <h2 className="text-xs font-semibold uppercase tracking-wider text-syz-muted">
-            Downstream ({downstreamGoalIds.size})
+          <h2 className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-syz-muted">
+            <span>Downstream ({downstreamGoalIds.size})</span>
+            <HelpTip content={SYZ_GLOSSARY.downstream} label="About downstream dependencies" />
           </h2>
           {Array.from(downstreamGoalIds).map((did) => {
             const dg = graph.goalsById.get(did);

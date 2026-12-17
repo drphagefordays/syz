@@ -18,8 +18,9 @@ import { AlertOctagon, CheckCircle2, Lock, Package, PlayCircle } from "lucide-re
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { DecryptedGraph } from "../../domain/graph-state.ts";
 import { statusDisplayLabel } from "../../domain/graph-state.ts";
+import { SYZ_GLOSSARY } from "../../lib/glossary.ts";
 import type { SyzTheme } from "../../lib/theme.ts";
-import { Badge } from "../ui/Primitives.tsx";
+import { Badge, HelpTip } from "../ui/Primitives.tsx";
 
 function computeLayeredFallback(
   nodes: readonly Node<SyzNodeData>[],
@@ -433,6 +434,10 @@ export default function SyzygyGalaxyCanvas({
           <Badge tone="cyan">solid = ready</Badge>
           {mode === "syzygy" && <Badge tone="amber">dotted = shared USING</Badge>}
           <Badge tone="magenta">dashed = blocked</Badge>
+          <HelpTip
+            content={`${mode === "syzygy" ? SYZ_GLOSSARY.syzygy : SYZ_GLOSSARY.galaxy} ${SYZ_GLOSSARY.canvasLegend}`}
+            label="About canvas legend"
+          />
         </div>
       </div>
 

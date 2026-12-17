@@ -32,7 +32,8 @@ import type {
   SpaceSummaryDto,
 } from "../../api/types.ts";
 import { useVault } from "../../crypto/session.tsx";
-import { Badge, Button, Card, Input } from "../ui/Primitives.tsx";
+import { SYZ_GLOSSARY } from "../../lib/glossary.ts";
+import { Badge, Button, Card, HelpTip, Input } from "../ui/Primitives.tsx";
 
 export function MembersPanel({
   space,
@@ -41,6 +42,7 @@ export function MembersPanel({
   rawEnvelopes,
   onKeysRotated,
   onSpaceDeleted,
+  onRecoveryKeyExported,
 }: {
   space: SpaceSummaryDto;
   spaceInfo: DecryptedSpacePayload | null;
@@ -48,6 +50,7 @@ export function MembersPanel({
   rawEnvelopes: readonly KeyEnvelopeDto[];
   onKeysRotated: () => Promise<void>;
   onSpaceDeleted: () => void;
+  onRecoveryKeyExported?: () => void;
 }) {
   const { identity, unwrapSpaceEnvelopesForSteward } = useVault();
   const qc = useQueryClient();
@@ -355,6 +358,7 @@ export function MembersPanel({
       a.click();
       URL.revokeObjectURL(url);
       setExportedRecoveryKey(formatted);
+      onRecoveryKeyExported?.();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to export recovery bundle");
     } finally {
@@ -418,6 +422,7 @@ export function MembersPanel({
           <h2 className="flex items-center gap-2 text-sm font-semibold">
             <UserPlus className="h-4 w-4 text-syz-cyan" />
             Create one-time invite
+            <HelpTip content={SYZ_GLOSSARY.oneTimeInvite} label="About one-time invites" />
           </h2>
           <form onSubmit={handleCreateInvite} className="grid gap-3 sm:grid-cols-3">
             <Input
@@ -479,6 +484,7 @@ export function MembersPanel({
                 className="accent-syz-cyan"
               />
               History from today only (wrap only epoch {keyring.currentEpoch})
+              <HelpTip content={SYZ_GLOSSARY.historyFromToday} label="About History from today only" />
             </label>
           </div>
           {pending.map((m) => (
@@ -493,8 +499,9 @@ export function MembersPanel({
                   </span>
                   <Badge tone="amber">{m.role}</Badge>
                 </div>
-                <p className="font-mono text-[11px] text-syz-muted">
-                  Safety code: {mutualCodes[m.id] ?? "..."}
+                <p className="flex items-center gap-1.5 font-mono text-[11px] text-syz-muted">
+                  <span>Safety code: {mutualCodes[m.id] ?? "..."}</span>
+                  <HelpTip content={SYZ_GLOSSARY.safetyCode} label="About safety code" />
                 </p>
               </div>
               <div className="flex gap-2">
@@ -532,9 +539,12 @@ export function MembersPanel({
                   </span>
                   <Badge tone={m.role === "steward" ? "cyan" : "neutral"}>{m.role}</Badge>
                 </div>
-                <p className="text-[11px] text-syz-muted">
-                  Last active: {m.last_seen_day} · Mutual code:{" "}
-                  <span className="font-mono">{mutualCodes[m.id]?.slice(0, 14) ?? "..."}…</span>
+                <p className="flex flex-wrap items-center gap-1 text-[11px] text-syz-muted">
+                  <span>
+                    Last active: {m.last_seen_day} · Mutual code:{" "}
+                    <span className="font-mono">{mutualCodes[m.id]?.slice(0, 14) ?? "..."}…</span>
+                  </span>
+                  <HelpTip content={SYZ_GLOSSARY.mutualCode} label="About mutual safety code" />
                 </p>
               </div>
               {isSteward && m.id !== space.membership_id && (
@@ -578,17 +588,26 @@ export function MembersPanel({
             decrypt future edits.
           </p>
           <div className="flex flex-wrap gap-2">
-            <Button variant="secondary" disabled={busy} onClick={handleRotateEpoch}>
-              <RefreshCw className="h-4 w-4" />
-              Rotate Space Key epoch
-            </Button>
-            <Button variant="secondary" disabled={busy} onClick={handleReencryptSpace}>
-              Re-encrypt metadata & prune unused epochs
-            </Button>
-            <Button variant="secondary" disabled={busy} onClick={handleExportRecoveryKey}>
-              <Download className="h-4 w-4" />
-              Export offline Space Recovery Key
-            </Button>
+            <div className="inline-flex items-center gap-1">
+              <Button variant="secondary" disabled={busy} onClick={handleRotateEpoch}>
+                <RefreshCw className="h-4 w-4" />
+                Rotate Space Key epoch
+              </Button>
+              <HelpTip content={SYZ_GLOSSARY.rotateEpoch} label="About rotating Space Key epoch" />
+            </div>
+            <div className="inline-flex items-center gap-1">
+              <Button variant="secondary" disabled={busy} onClick={handleReencryptSpace}>
+                Re-encrypt metadata & prune unused epochs
+              </Button>
+              <HelpTip content={SYZ_GLOSSARY.pruneEpochs} label="About pruning unused epochs" />
+            </div>
+            <div className="inline-flex items-center gap-1">
+              <Button variant="secondary" disabled={busy} onClick={handleExportRecoveryKey}>
+                <Download className="h-4 w-4" />
+                Export offline Space Recovery Key
+              </Button>
+              <HelpTip content={SYZ_GLOSSARY.spaceRecoveryKey} label="About offline Space Recovery Key" />
+            </div>
           </div>
           {exportedRecoveryKey && (
             <div className="rounded-lg border border-syz-amber/50 bg-syz-amber/10 p-3 text-xs text-syz-amberInk">
@@ -603,8 +622,11 @@ export function MembersPanel({
           <div className="border-t border-syz-border pt-4">
             <h3 className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-syz-magenta">
               <ShieldAlert className="h-4 w-4" />
-              Irreversible space deletion (
-              {space.active_steward_count >= 2 ? "2-steward quorum" : "sole steward"})
+              <span>
+                Irreversible space deletion (
+                {space.active_steward_count >= 2 ? "2-steward quorum" : "sole steward"})
+              </span>
+              <HelpTip content={SYZ_GLOSSARY.deleteSpace} label="About space deletion quorum" />
             </h3>
             {deleteApprovals.length > 0 && (
               <p className="mt-1 text-xs text-syz-amber">

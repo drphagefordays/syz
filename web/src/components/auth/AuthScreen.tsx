@@ -3,7 +3,7 @@ import { useEffect, useState, type FormEvent } from "react";
 import { useVault } from "../../crypto/session.tsx";
 import { SYZ_GLOSSARY } from "../../lib/glossary.ts";
 import type { SyzTheme } from "../../lib/theme.ts";
-import { Badge, Button, Card, InfoTip, Input } from "../ui/Primitives.tsx";
+import { Badge, Button, Card, HelpTip, Input } from "../ui/Primitives.tsx";
 import { SyzLogo } from "../ui/SyzLogo.tsx";
 
 export function AuthScreen({
@@ -119,15 +119,7 @@ export function AuthScreen({
           <SyzLogo className="mb-3 h-12 w-12" />
           <div className="flex items-center gap-2">
             <h1 className="text-2xl font-semibold tracking-tight">Syz</h1>
-            <InfoTip content={SYZ_GLOSSARY.syz}>
-              <button
-                type="button"
-                className="rounded-full border border-syz-border px-1.5 text-xs text-syz-muted hover:text-syz-text"
-                aria-label="What does Syz mean?"
-              >
-                ?
-              </button>
-            </InfoTip>
+            <HelpTip content={SYZ_GLOSSARY.syz} label="What does Syz mean?" />
           </div>
           <p className="mt-1 text-sm text-syz-muted">
             End-to-end encrypted coordination for collective action.
@@ -181,6 +173,7 @@ export function AuthScreen({
             <div className="flex items-center gap-2">
               <ShieldCheck className="h-5 w-5 text-syz-cyan" />
               <h2 className="text-base font-semibold">Save your 256-bit recovery key</h2>
+              <HelpTip content={SYZ_GLOSSARY.recoveryKey} label="About recovery keys" />
             </div>
             <p className="text-xs leading-relaxed text-syz-muted">
               Syz stores <strong>no email address or password</strong> and cannot reset your
@@ -317,8 +310,12 @@ export function AuthScreen({
                   locally and seals them to your Passkey and a 256-bit recovery key.
                 </p>
                 <div className="space-y-1">
-                  <label className="block text-xs font-medium text-syz-muted" htmlFor="opt-pw">
-                    Optional unlock passphrase (recommended — also the quickest way to unlock after a page refresh or idle lock)
+                  <label className="flex items-center gap-1.5 text-xs font-medium text-syz-muted" htmlFor="opt-pw">
+                    <span>
+                      Optional unlock passphrase (recommended — quickest way to unlock after refresh
+                      or idle lock)
+                    </span>
+                    <HelpTip content={SYZ_GLOSSARY.passphrase} label="About unlock passphrase" />
                   </label>
                   <Input
                     id="opt-pw"

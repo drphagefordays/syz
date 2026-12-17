@@ -13,8 +13,9 @@ import { useEffect, useState, type FormEvent } from "react";
 import { api } from "../../api/client.ts";
 import type { DecryptedSpacePayload, SpaceSummaryDto } from "../../api/types.ts";
 import { useVault } from "../../crypto/session.tsx";
+import { SYZ_GLOSSARY } from "../../lib/glossary.ts";
 import type { SyzTheme } from "../../lib/theme.ts";
-import { Badge, Button, Card, Input } from "../ui/Primitives.tsx";
+import { Badge, Button, Card, HelpTip, Input } from "../ui/Primitives.tsx";
 import { SyzLogo } from "../ui/SyzLogo.tsx";
 
 export function SpacesHome({
@@ -228,11 +229,13 @@ export function SpacesHome({
                     <Badge tone="amber">{s.role}</Badge>
                   </div>
                   <p className="text-xs text-syz-muted">
-                    Send your safety code to a steward over Signal or in person so they can wrap
-                    your Space Key.
+                    Send your safety code to a steward over a separate channel so they can wrap your
+                    Space Key. This page checks automatically every 30 seconds — once approved, open
+                    the space to pick your alias.
                   </p>
-                  <p className="font-mono text-xs tracking-wider text-syz-amberInk">
-                    {safetyCodes[s.space_id] ?? "Computing safety code..."}
+                  <p className="flex items-center gap-1.5 font-mono text-xs tracking-wider text-syz-amberInk">
+                    <span>{safetyCodes[s.space_id] ?? "Computing safety code..."}</span>
+                    <HelpTip content={SYZ_GLOSSARY.safetyCode} label="About safety code" />
                   </p>
                 </div>
                 <Button variant="secondary" onClick={() => copyApprovalPing(s.space_id)}>
@@ -294,6 +297,7 @@ export function SpacesHome({
           <h2 className="mb-3 flex items-center gap-2 text-sm font-semibold">
             <Plus className="h-4 w-4 text-syz-cyan" />
             Create a new space
+            <HelpTip content={SYZ_GLOSSARY.createSpace} label="About encrypted spaces" />
           </h2>
           <form onSubmit={handleCreateSpace} className="space-y-3">
             <Input
@@ -323,6 +327,7 @@ export function SpacesHome({
           <h2 className="mb-3 flex items-center gap-2 text-sm font-semibold">
             <Ticket className="h-4 w-4 text-syz-amber" />
             Join with an invite link
+            <HelpTip content={SYZ_GLOSSARY.joinInvite} label="About joining with an invite" />
           </h2>
           <form onSubmit={handleClaimInvite} className="space-y-3">
             <p className="text-xs text-syz-muted">

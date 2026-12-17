@@ -3,6 +3,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ArrowLeft,
   CircleDot,
+  Compass,
   Download,
   GitBranch,
   ListChecks,
@@ -20,6 +21,7 @@ import { lazy, Suspense, useCallback, useEffect, useState, type FormEvent } from
 import { api } from "../../api/client.ts";
 import type {
   ContributionStatus,
+  DecryptedAliasPayload,
   DecryptedSpacePayload,
   GoalStatus,
   KeyEnvelopeDto,
@@ -33,13 +35,22 @@ import { useVault } from "../../crypto/session.tsx";
 import { decryptGraphSnapshot, type DecryptedGraph } from "../../domain/graph-state.ts";
 import { buildFullSpaceExport, buildSanitizedPatternExport } from "../../lib/export.ts";
 import { SYZ_GLOSSARY } from "../../lib/glossary.ts";
+import {
+  createInitialOnboardingState,
+  getOnboardingSteps,
+  readOnboardingState,
+  saveOnboardingState,
+  type OnboardingState,
+  type OnboardingStepId,
+} from "../../lib/onboarding.ts";
 import type { ParsedDraftTriad } from "../../lib/paste-to-draft.ts";
 import type { SyzTheme } from "../../lib/theme.ts";
 import { CirclesPanel } from "../circles/CirclesPanel.tsx";
 import { ObjectionDrawer } from "../governance/ObjectionDrawer.tsx";
-import { Badge, Button, Card, InfoTip, Input } from "../ui/Primitives.tsx";
+import { Badge, Button, Card, HelpTip, InfoTip, Input } from "../ui/Primitives.tsx";
 import { SyzLogo } from "../ui/SyzLogo.tsx";
 import { CloneModal } from "../ux/CloneModal.tsx";
+import { OnboardingChecklist, OnboardingWelcomeModal } from "../ux/OnboardingFlow.tsx";
 import { PasteDraftModal } from "../ux/PasteDraftModal.tsx";
 import { UndoToast, type UndoAction } from "../ux/UndoToast.tsx";
 import { NodeFocusView } from "../views/NodeFocusView.tsx";
@@ -108,6 +119,8 @@ export function SpaceShell({
   const [keyError, setKeyError] = useState<string | null>(null);
   const [newAlias, setNewAlias] = useState("");
   const [savingAlias, setSavingAlias] = useState(false);
+  const [myAlias, setMyAlias] = useState<string | null>(null);
+  const [onboarding, setOnboarding] = useState<OnboardingState | null>(null);
 
   const [showObjections, setShowObjections] = useState(false);
   const [showClone, setShowClone] = useState(false);
@@ -257,15 +270,127 @@ export function SpaceShell({
     readCachedSpaceSnapshot,
   ]);
 
+  const space = spaceQuery.data;
+  const needsAlias = Boolean(space && space.alias_ct_b64 === null);
+  const membershipId = space?.membership_id ?? null;
+
+  // Decrypt current member's alias (for the personalized onboarding greeting)
+  useEffect(() => {
+    if (!space?.alias_ct_b64 || !keyring) return;
+    let cancelled = false;
+    const ct = fromBase64(space.alias_ct_b64);
+    const epochs = [...keyring.listEpochs()].reverse();
+    (async () => {
+      for (const ep of epochs) {
+        try {
+          const dec = await keyring.decryptEpoch<DecryptedAliasPayload>(
+            "membership_alias",
+            space.membership_id,
+            ep,
+            ct
+          );
+          if (!cancelled) setMyAlias(dec.display_alias);
+          return;
+        } catch {
+          // Try earlier epoch if alias was encrypted before a rotation
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [space?.alias_ct_b64, space?.membership_id, keyring]);
+
+  // Initialize per-space onboarding once the user has chosen an alias
+  useEffect(() => {
+    if (!space || needsAlias || !keyring) {
+      setOnboarding(null);
+      return;
+    }
+    const existing = readOnboardingState(spaceId, space.membership_id);
+    if (existing) {
+      setOnboarding(existing);
+    } else {
+      const initial = createInitialOnboardingState();
+      saveOnboardingState(spaceId, space.membership_id, initial);
+      setOnboarding(initial);
+    }
+  }, [space, needsAlias, keyring, spaceId]);
+
+  const updateOnboarding = useCallback(
+    (updater: (prev: OnboardingState) => OnboardingState) => {
+      if (!membershipId) return;
+      setOnboarding((prev) => {
+        const base = prev ?? createInitialOnboardingState();
+        const next = updater(base);
+        saveOnboardingState(spaceId, membershipId, next);
+        return next;
+      });
+    },
+    [membershipId, spaceId]
+  );
+
+  const markOnboardingStep = useCallback(
+    (stepId: OnboardingStepId) => {
+      updateOnboarding((prev) => {
+        if (prev.completedSteps.includes(stepId)) return prev;
+        return { ...prev, completedSteps: [...prev.completedSteps, stepId] };
+      });
+    },
+    [updateOnboarding]
+  );
+
   const refreshGraph = useCallback(async () => {
     await qc.invalidateQueries({ queryKey: ["graph", spaceId] });
     await qc.invalidateQueries({ queryKey: ["space", spaceId] });
   }, [qc, spaceId]);
 
-  const openGoal = useCallback((goalId: string) => {
-    setSelectedGoalId(goalId);
-    setTab("node");
-  }, []);
+  const selectTab = useCallback(
+    (next: SpaceTab) => {
+      setTab(next);
+      if (next === "syzygy" || next === "galaxy") {
+        markOnboardingStep("zoom_map");
+      } else if (next === "circles") {
+        markOnboardingStep("explore_governance");
+      }
+    },
+    [markOnboardingStep]
+  );
+
+  const openGoal = useCallback(
+    (goalId: string) => {
+      setSelectedGoalId(goalId);
+      setTab("node");
+      markOnboardingStep("open_or_draft_goal");
+    },
+    [markOnboardingStep]
+  );
+
+  const jumpToOnboardingStep = useCallback(
+    (stepId: OnboardingStepId) => {
+      switch (stepId) {
+        case "open_or_draft_goal":
+          setTab("ready");
+          break;
+        case "shape_method_using":
+          setTab(graph && graph.goals.length > 0 ? "node" : "ready");
+          break;
+        case "publish_or_commit":
+          setTab("ready");
+          break;
+        case "zoom_map":
+          selectTab("syzygy");
+          break;
+        case "explore_governance":
+          selectTab("circles");
+          break;
+        case "backup_steward":
+          selectTab("members");
+          break;
+      }
+    },
+    [graph, selectTab]
+  );
 
   async function handleSaveAlias(e: FormEvent) {
     e.preventDefault();
@@ -273,15 +398,17 @@ export function SpaceShell({
     if (!keyring || !space) return;
     setSavingAlias(true);
     try {
+      const trimmedAlias = newAlias.trim();
       const { keyEpoch, ciphertext } = await keyring.encryptCurrent(
         "membership_alias",
         space.membership_id,
-        { display_alias: newAlias.trim() }
+        { display_alias: trimmedAlias }
       );
       await api.memberships.updateMyAlias(spaceId, {
         key_epoch: keyEpoch,
         alias_ct_b64: toBase64(ciphertext),
       });
+      setMyAlias(trimmedAlias);
       setNewAlias("");
       await qc.invalidateQueries({ queryKey: ["space", spaceId] });
       await qc.invalidateQueries({ queryKey: ["memberships", spaceId] });
@@ -484,10 +611,8 @@ export function SpaceShell({
     downloadJson(`syz-pattern-${rootGoalId.slice(0, 8)}.json`, pattern);
   }
 
-  const space = spaceQuery.data;
   const canEdit = Boolean(space && space.role !== "observer");
   const canExport = Boolean(space && (space.role === "steward" || space.role === "coordinator"));
-  const needsAlias = Boolean(space && space.alias_ct_b64 === null);
   const selectedGoal =
     (graph && (selectedGoalId ? graph.goalsById.get(selectedGoalId) : graph.goals[0])) || null;
 
@@ -516,14 +641,36 @@ export function SpaceShell({
                 {spaceInfo?.name ?? "Loading space..."}
               </h1>
               {space && (
-                <p className="text-[11px] text-syz-muted">
-                  E2EE · Epoch {space.current_key_epoch ?? 1} · {space.role}
+                <p className="flex items-center gap-1.5 text-[11px] text-syz-muted">
+                  <span>
+                    E2EE · Epoch {space.current_key_epoch ?? 1} · {space.role}
+                  </span>
+                  <HelpTip content={SYZ_GLOSSARY.epoch} label="About encryption epochs" />
                 </p>
               )}
             </div>
           </div>
 
           <div className="flex items-center gap-1">
+            {space && !needsAlias && (
+              <InfoTip content={SYZ_GLOSSARY.guide}>
+                <Button
+                  variant="ghost"
+                  className="px-2 text-xs"
+                  onClick={() =>
+                    updateOnboarding((prev) => ({
+                      ...prev,
+                      phase: prev.phase === "checklist" && !prev.collapsed ? "welcome" : "checklist",
+                      collapsed: false,
+                    }))
+                  }
+                  aria-label="Open guide"
+                >
+                  <Compass className="h-4 w-4" />
+                  <span className="hidden sm:inline">Guide</span>
+                </Button>
+              </InfoTip>
+            )}
             {canExport && graph && (
               <InfoTip content="Export decrypted full space JSON (client-side; pseudonymous aliases only, no emails or keys).">
                 <Button variant="ghost" className="px-2" onClick={handleFullExport} aria-label="Export JSON">
@@ -551,7 +698,7 @@ export function SpaceShell({
               <InfoTip key={t.id} content={t.tip}>
                 <button
                   type="button"
-                  onClick={() => setTab(t.id)}
+                  onClick={() => selectTab(t.id)}
                   className={`inline-flex shrink-0 items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
                     active
                       ? "border border-syz-cyan/60 bg-syz-cyan/15 text-syz-cyanInk"
@@ -633,6 +780,31 @@ export function SpaceShell({
           </Card>
         )}
 
+        {onboarding?.phase === "checklist" && space && !needsAlias && (
+          <OnboardingChecklist
+            steps={getOnboardingSteps(space.role, space.active_steward_count)}
+            completedSteps={onboarding.completedSteps}
+            collapsed={onboarding.collapsed}
+            onToggleCollapsed={() =>
+              updateOnboarding((prev) => ({ ...prev, collapsed: !prev.collapsed }))
+            }
+            onToggleStep={(stepId) =>
+              updateOnboarding((prev) => {
+                const exists = prev.completedSteps.includes(stepId);
+                return {
+                  ...prev,
+                  completedSteps: exists
+                    ? prev.completedSteps.filter((id) => id !== stepId)
+                    : [...prev.completedSteps, stepId],
+                };
+              })
+            }
+            onJumpToStep={jumpToOnboardingStep}
+            onReplayIntro={() => updateOnboarding((prev) => ({ ...prev, phase: "welcome" }))}
+            onDismiss={() => updateOnboarding((prev) => ({ ...prev, phase: "dismissed" }))}
+          />
+        )}
+
         {tab === "ready" && graph && space && (
           <ReadyQueueView
             spaceId={spaceId}
@@ -646,6 +818,9 @@ export function SpaceShell({
             onSelectGoal={openGoal}
             onClaimMethod={async (methodId: string, status: ContributionStatus) => {
               const res = await api.contributions.upsert(spaceId, methodId, { status });
+              if (status === "committed" || status === "completed") {
+                markOnboardingStep("publish_or_commit");
+              }
               await refreshGraph();
               return res.consumed_resources;
             }}
@@ -666,11 +841,15 @@ export function SpaceShell({
               isSteward={space.role === "steward"}
               myMembershipId={space.membership_id}
               onSelectGoal={openGoal}
-              onOpenObjections={() => setShowObjections(true)}
+              onOpenObjections={() => {
+                setShowObjections(true);
+                markOnboardingStep("explore_governance");
+              }}
               onOpenClone={() => setShowClone(true)}
               onExportPattern={() => handleExportSanitizedPattern(selectedGoal.id)}
               onPublishGoal={async () => {
                 await api.goals.publish(spaceId, selectedGoal.id);
+                markOnboardingStep("publish_or_commit");
                 await refreshGraph();
               }}
               onTransitionStatus={async (status: GoalStatus) => {
@@ -707,6 +886,7 @@ export function SpaceShell({
                   key_epoch: keyEpoch,
                   payload_ct_b64: toBase64(ciphertext),
                 });
+                markOnboardingStep("shape_method_using");
                 await refreshGraph();
               }}
               onUpdateMethod={async (methodId, version, patch) => {
@@ -757,6 +937,7 @@ export function SpaceShell({
                   key_epoch: keyEpoch,
                   payload_ct_b64: toBase64(ciphertext),
                 });
+                markOnboardingStep("shape_method_using");
                 await refreshGraph();
               }}
               onToggleResourceStatus={async (resourceId, version, next) => {
@@ -865,6 +1046,7 @@ export function SpaceShell({
             rawEnvelopes={rawEnvelopes}
             onKeysRotated={refreshKeys}
             onSpaceDeleted={onBack}
+            onRecoveryKeyExported={() => markOnboardingStep("backup_steward")}
           />
         )}
 
@@ -907,6 +1089,17 @@ export function SpaceShell({
       )}
 
       <UndoToast action={undoAction} onDismiss={() => setUndoAction(null)} />
+
+      {onboarding?.phase === "welcome" && space && !needsAlias && (
+        <OnboardingWelcomeModal
+          alias={myAlias}
+          spaceName={spaceInfo?.name ?? null}
+          onStartTour={() =>
+            updateOnboarding((prev) => ({ ...prev, phase: "checklist", collapsed: false }))
+          }
+          onDismiss={() => updateOnboarding((prev) => ({ ...prev, phase: "dismissed" }))}
+        />
+      )}
     </div>
   );
 }

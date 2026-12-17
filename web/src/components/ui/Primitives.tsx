@@ -1,5 +1,12 @@
 import * as Tooltip from "@radix-ui/react-tooltip";
-import { forwardRef, type ButtonHTMLAttributes, type InputHTMLAttributes, type ReactNode } from "react";
+import { HelpCircle } from "lucide-react";
+import {
+  forwardRef,
+  useState,
+  type ButtonHTMLAttributes,
+  type InputHTMLAttributes,
+  type ReactNode,
+} from "react";
 
 type ButtonVariant = "primary" | "secondary" | "ghost" | "danger";
 
@@ -90,7 +97,51 @@ export function InfoTip({
       <Tooltip.Portal>
         <Tooltip.Content
           sideOffset={6}
-          className="z-50 max-w-xs rounded-lg border border-syz-border bg-syz-surface px-3 py-2 text-xs leading-relaxed text-syz-text shadow-lg"
+          className="z-50 max-w-xs rounded-lg border border-syz-border bg-syz-surface px-3 py-2 text-left text-xs font-normal normal-case leading-relaxed tracking-normal text-syz-text shadow-lg"
+        >
+          {content}
+          <Tooltip.Arrow className="fill-syz-border" />
+        </Tooltip.Content>
+      </Tooltip.Portal>
+    </Tooltip.Root>
+  );
+}
+
+/**
+ * Compact inline `(?)` tooltip trigger. Opens on hover, keyboard focus, and
+ * tap/click (for touch devices) without activating surrounding buttons/labels.
+ */
+export function HelpTip({
+  content,
+  label = "More info",
+  className = "",
+}: {
+  content: string;
+  label?: string;
+  className?: string;
+}) {
+  const [open, setOpen] = useState(false);
+  return (
+    <Tooltip.Root open={open} onOpenChange={setOpen} delayDuration={200}>
+      <Tooltip.Trigger asChild>
+        <button
+          type="button"
+          aria-label={label}
+          onClick={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            setOpen((prev) => !prev);
+          }}
+          className={`inline-flex shrink-0 items-center justify-center rounded-full text-syz-muted/80 transition hover:text-syz-cyan focus-visible:text-syz-cyan ${className}`}
+        >
+          <HelpCircle className="h-3.5 w-3.5" />
+        </button>
+      </Tooltip.Trigger>
+      <Tooltip.Portal>
+        <Tooltip.Content
+          sideOffset={6}
+          collisionPadding={12}
+          className="z-50 max-w-xs rounded-lg border border-syz-border bg-syz-surface px-3 py-2 text-left text-xs font-normal normal-case leading-relaxed tracking-normal text-syz-text shadow-lg"
         >
           {content}
           <Tooltip.Arrow className="fill-syz-border" />

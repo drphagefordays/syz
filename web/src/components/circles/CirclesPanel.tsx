@@ -19,7 +19,7 @@ import type {
 } from "../../api/types.ts";
 import { useVault } from "../../crypto/session.tsx";
 import { SYZ_GLOSSARY } from "../../lib/glossary.ts";
-import { Badge, Button, Card, InfoTip, Input } from "../ui/Primitives.tsx";
+import { Badge, Button, Card, HelpTip, InfoTip, Input } from "../ui/Primitives.tsx";
 
 const KIND_LABELS: Record<CircleKind, { label: string; tip: string; tone: "cyan" | "amber" | "magenta" }> = {
   project_crew: { label: "Crew", tip: SYZ_GLOSSARY.crew, tone: "cyan" },
@@ -343,6 +343,7 @@ export function CirclesPanel({
           <h2 className="flex items-center gap-2 text-sm font-semibold">
             <Plus className="h-4 w-4 text-syz-cyan" />
             Create sociocratic circle
+            <HelpTip content={SYZ_GLOSSARY.createCircle} label="About sociocratic circles" />
           </h2>
           <form onSubmit={handleCreateCircle} className="space-y-3">
             <div className="grid gap-3 sm:grid-cols-2">
@@ -375,10 +376,18 @@ export function CirclesPanel({
                 onChange={(e) => setIsRestricted(e.target.checked)}
                 className="mt-0.5 accent-syz-magenta"
               />
-              <span>
-                <strong>Restricted circle (need-to-know):</strong> encrypts the circle name and
-                goals under a dedicated Circle Key. Non-members only see{" "}
-                <em>&ldquo;Blocked by a restricted dependency&rdquo;</em> when it blocks a visible goal.
+              <span className="flex items-start gap-1.5">
+                <span>
+                  <strong>Restricted circle (need-to-know):</strong> encrypts the circle name and
+                  goals under a dedicated Circle Key. Non-members only see{" "}
+                  <em>&ldquo;Blocked by a restricted dependency&rdquo;</em> when it blocks a visible
+                  goal.
+                </span>
+                <HelpTip
+                  content={SYZ_GLOSSARY.restrictedCircle}
+                  label="About restricted circles"
+                  className="mt-0.5"
+                />
               </span>
             </label>
             <Button type="submit" disabled={busy}>

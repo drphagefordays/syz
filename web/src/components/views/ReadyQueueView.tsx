@@ -22,7 +22,7 @@ import {
 import { formatPlainTextBriefing, type BriefingItem } from "../../lib/briefing.ts";
 import { SYZ_GLOSSARY } from "../../lib/glossary.ts";
 import { SyzSearchIndex } from "../../lib/search-index.ts";
-import { Badge, Button, Card, InfoTip, Input } from "../ui/Primitives.tsx";
+import { Badge, Button, Card, HelpTip, InfoTip, Input } from "../ui/Primitives.tsx";
 
 type QueueFilter = "ready" | "needs_scoping" | "blocked" | "all";
 
@@ -255,15 +255,18 @@ export function ReadyQueueView({
               <Plus className="h-4 w-4" />
               Add TO
             </Button>
-            <Button
-              type="button"
-              variant="secondary"
-              disabled={isOffline}
-              onClick={onOpenPasteModal}
-            >
-              <ClipboardPaste className="h-4 w-4" />
-              Paste notes
-            </Button>
+            <div className="flex items-center gap-1">
+              <Button
+                type="button"
+                variant="secondary"
+                disabled={isOffline}
+                onClick={onOpenPasteModal}
+              >
+                <ClipboardPaste className="h-4 w-4" />
+                Paste notes
+              </Button>
+              <HelpTip content={SYZ_GLOSSARY.pasteNotes} label="About Paste notes" />
+            </div>
           </form>
           {similarGoals.length > 0 && (
             <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-syz-amberInk">
@@ -344,6 +347,7 @@ export function ReadyQueueView({
               {tab.label}
             </button>
           ))}
+          <HelpTip content={SYZ_GLOSSARY.queueFilters} label="About queue filters" className="ml-0.5" />
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
@@ -377,10 +381,11 @@ export function ReadyQueueView({
                   className="accent-syz-cyan"
                 />
                 Gaps only
+                <HelpTip content={SYZ_GLOSSARY.gapsOnly} label="About Gaps only" />
               </label>
             </>
           )}
-          <InfoTip content="Copies a plain-text briefing for Signal/WhatsApp. Restricted circles are excluded by default. Note: OS clipboards are outside E2EE.">
+          <div className="inline-flex items-center gap-1">
             <Button variant="secondary" className="px-3 py-1.5 text-xs" onClick={handleCopyBriefing}>
               {copiedBriefing ? (
                 <Check className="h-3.5 w-3.5 text-syz-emerald" />
@@ -389,7 +394,8 @@ export function ReadyQueueView({
               )}
               {copiedBriefing ? "Copied briefing" : "Copy briefing"}
             </Button>
-          </InfoTip>
+            <HelpTip content={SYZ_GLOSSARY.copyBriefing} label="About Copy briefing" />
+          </div>
         </div>
       </div>
 
