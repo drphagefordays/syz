@@ -1344,3 +1344,77 @@ async fn c4_envelopes_from_revoked_signers_stay_listable() {
     assert_eq!(arr.len(), 1, "{list}");
     assert_eq!(arr[0]["wrapped_by_status"], "revoked");
 }
+
+#[tokio::test]
+async fn m14_visibility_change_must_reencrypt_trashed_children_and_check_version() {
+    let c = ctx_or_skip!(ctx().await);
+    let s = two_member_space(&c).await;
+    let g = goal(&c.admin, s.id, "space", None, s.alice_mem).await;
+    let live = Uuid::new_v4();
+    let trashed = Uuid::new_v4();
+    for (id, deleted) in [(live, false), (trashed, true)] {
+        sqlx::query(
+            "INSERT INTO methods (id, space_id, goal_id, status, key_epoch, payload_ct, deleted_at) VALUES ($1, $2, $3, 'active_required', 1, $4, CASE WHEN $5 THEN now() END)",
+        )
+        .bind(id)
+        .bind(s.id)
+        .bind(g)
+        .bind(vec![4u8; 32])
+        .bind(deleted)
+        .execute(&c.admin)
+        .await
+        .unwrap();
+    }
+    let uri = format!("/api/v1/spaces/{}/goals/{g}/visibility", s.id);
+    let body = |methods: Vec<Uuid>, version: i32| {
+        json!({
+            "visibility": "restricted", "circle_id": s.restricted_circle, "key_epoch": 1,
+            "goal_payload_ct_b64": ct(),
+            "methods": methods.iter().map(|id| json!({ "id": id, "payload_ct_b64": ct() })).collect::<Vec<_>>(),
+            "local_resources": [], "expected_version": version,
+        })
+    };
+    let (st, _, b) = send(
+        &c.app,
+        Method::POST,
+        &uri,
+        Some(&s.alice_cookie),
+        Some(body(vec![live], 1)),
+        &[],
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(
+        b["error"]["code"], "REENCRYPT_INCOMPLETE",
+        "trashed method left behind"
+    );
+    let (st, _, b) = send(
+        &c.app,
+        Method::POST,
+        &uri,
+        Some(&s.alice_cookie),
+        Some(body(vec![live, trashed], 99)),
+        &[],
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(b["error"]["code"], "VERSION_CONFLICT");
+    let (st, _, b) = send(
+        &c.app,
+        Method::POST,
+        &uri,
+        Some(&s.alice_cookie),
+        Some(body(vec![live, trashed], 1)),
+        &[],
+    )
+    .await;
+    assert_eq!(st, StatusCode::NO_CONTENT, "{b}");
+    let epochs_ok: bool =
+        sqlx::query_scalar("SELECT bool_and(payload_ct = $2) FROM methods WHERE goal_id = $1")
+            .bind(g)
+            .bind(vec![7u8; 48])
+            .fetch_one(&c.admin)
+            .await
+            .unwrap();
+    assert!(epochs_ok, "trashed method re-encrypted too");
+}

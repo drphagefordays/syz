@@ -89,6 +89,11 @@ pub struct ChangeGoalVisibilityRequest {
     pub methods: Vec<ReencryptedEntityInput>,
     #[serde(default)]
     pub local_resources: Vec<ReencryptedEntityInput>,
+    /// M14: encrypted contribution notes on this goal's methods (contribution ids).
+    #[serde(default)]
+    pub contribution_notes: Vec<ReencryptedEntityInput>,
+    /// M14: optimistic concurrency on the goal (recommended; optional for old clients).
+    pub expected_version: Option<i32>,
 }
 
 pub async fn list_circles(
@@ -458,16 +463,42 @@ pub async fn change_goal_visibility(
     let goal_ct = decode_b64(&req.goal_payload_ct_b64, "goal_payload_ct_b64")?;
     lock_space_graph(&mut tx, space_id).await?;
 
-    // Every live method and local resource must be re-encrypted under the new scope;
-    // anything left behind would stay readable with the old key (or unreadable).
-    let live_methods: Vec<Uuid> =
+    if let Some(v) = req.expected_version {
+        let current: i32 =
+            sqlx::query_scalar("SELECT version FROM goals WHERE id = $1 AND space_id = $2")
+                .bind(goal_id)
+                .bind(space_id)
+                .fetch_one(&mut *tx)
+                .await?;
+        if current != v {
+            return Err(ApiError::version_conflict());
+        }
+    }
+
+    // M14: every method and local resource — trashed ones included — and every
+    // contribution note must be re-encrypted under the new scope; anything left
+    // behind would stay readable with the old key (or become unreadable).
+    sqlx::query("SELECT set_config('app.include_deleted', 'true', true)")
+        .execute(&mut *tx)
+        .await?;
+    let all_methods: Vec<Uuid> =
         sqlx::query_scalar("SELECT id FROM methods WHERE goal_id = $1 AND space_id = $2")
             .bind(goal_id)
             .bind(space_id)
             .fetch_all(&mut *tx)
             .await?;
-    let live_resources: Vec<Uuid> = sqlx::query_scalar(
+    let all_resources: Vec<Uuid> = sqlx::query_scalar(
         "SELECT id FROM resources WHERE scope_goal_id = $1 AND space_id = $2 AND is_shared = false",
+    )
+    .bind(goal_id)
+    .bind(space_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    let noted_contributions: Vec<Uuid> = sqlx::query_scalar(
+        r#"
+        SELECT c.id FROM contributions c JOIN methods m ON m.id = c.method_id
+        WHERE m.goal_id = $1 AND c.space_id = $2 AND c.note_ct IS NOT NULL
+        "#,
     )
     .bind(goal_id)
     .bind(space_id)
@@ -475,13 +506,18 @@ pub async fn change_goal_visibility(
     .await?;
     let sent_methods: Vec<Uuid> = req.methods.iter().map(|m| m.id).collect();
     let sent_resources: Vec<Uuid> = req.local_resources.iter().map(|r| r.id).collect();
+    let sent_notes: Vec<Uuid> = req.contribution_notes.iter().map(|n| n.id).collect();
     ensure_unique_ids(&sent_methods, "methods")?;
     ensure_unique_ids(&sent_resources, "local_resources")?;
+    ensure_unique_ids(&sent_notes, "contribution_notes")?;
     let same = |a: &[Uuid], b: &[Uuid]| a.len() == b.len() && a.iter().all(|x| b.contains(x));
-    if !same(&live_methods, &sent_methods) || !same(&live_resources, &sent_resources) {
+    if !same(&all_methods, &sent_methods)
+        || !same(&all_resources, &sent_resources)
+        || !same(&noted_contributions, &sent_notes)
+    {
         return Err(ApiError::conflict(
             "REENCRYPT_INCOMPLETE",
-            "Re-encrypt every method and local resource of this goal (reload and retry)",
+            "Re-encrypt every method, local resource (including trashed ones) and note of this goal (reload and retry)",
         ));
     }
 
@@ -502,9 +538,12 @@ pub async fn change_goal_visibility(
     .execute(&mut *tx)
     .await?;
 
+    // Every row must actually be rewritten (RLS could otherwise skip one silently,
+    // e.g. when the caller cannot see the new scope).
+    let mut updated: u64 = 0;
     for m in &req.methods {
         let ct = decode_b64(&m.payload_ct_b64, "methods[].payload_ct_b64")?;
-        sqlx::query(
+        updated += sqlx::query(
             "UPDATE methods SET key_epoch = $1, payload_ct = $2, version = version + 1, updated_at = now() WHERE id = $3 AND goal_id = $4 AND space_id = $5",
         )
         .bind(req.key_epoch)
@@ -513,12 +552,13 @@ pub async fn change_goal_visibility(
         .bind(goal_id)
         .bind(space_id)
         .execute(&mut *tx)
-        .await?;
+        .await?
+        .rows_affected();
     }
 
     for r in &req.local_resources {
         let ct = decode_b64(&r.payload_ct_b64, "local_resources[].payload_ct_b64")?;
-        sqlx::query(
+        updated += sqlx::query(
             "UPDATE resources SET payload_scope = $1, payload_scope_id = $2, key_epoch = $3, payload_ct = $4, version = version + 1, updated_at = now() WHERE id = $5 AND scope_goal_id = $6 AND is_shared = false AND space_id = $7",
         )
         .bind(p_scope)
@@ -529,8 +569,39 @@ pub async fn change_goal_visibility(
         .bind(goal_id)
         .bind(space_id)
         .execute(&mut *tx)
-        .await?;
+        .await?
+        .rows_affected();
     }
+
+    for n in &req.contribution_notes {
+        let ct = decode_b64(&n.payload_ct_b64, "contribution_notes[].payload_ct_b64")?;
+        updated += sqlx::query(
+            r#"
+            UPDATE contributions c SET key_epoch = $1, note_ct = $2, updated_at = now()
+            FROM methods m
+            WHERE c.id = $3 AND c.space_id = $4 AND m.id = c.method_id AND m.goal_id = $5
+            "#,
+        )
+        .bind(req.key_epoch)
+        .bind(&ct)
+        .bind(n.id)
+        .bind(space_id)
+        .bind(goal_id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    }
+    let expected =
+        (req.methods.len() + req.local_resources.len() + req.contribution_notes.len()) as u64;
+    if updated != expected {
+        return Err(ApiError::conflict(
+            "REENCRYPT_INCOMPLETE",
+            "Some items could not be re-encrypted under the new scope",
+        ));
+    }
+    sqlx::query("SELECT set_config('app.include_deleted', 'false', true)")
+        .execute(&mut *tx)
+        .await?;
 
     sqlx::query("SELECT syz_after_goal_scope_change($1, $2)")
         .bind(space_id)

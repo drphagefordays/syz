@@ -1248,6 +1248,27 @@ export function SpaceShell({
                       return { id: r.id, payload_ct_b64: toBase64(enc.ciphertext) };
                     })
                   );
+                  // Trashed steps/resources of this goal must move to the new key too,
+                  // otherwise restoring them later would expose (or lose) their content.
+                  const trashed = (await api.trash.list(spaceId)).filter(
+                    (t) => t.entity_type !== "goal" && t.parent_goal_id === selectedGoal.id
+                  );
+                  for (const t of trashed) {
+                    const srcRing = requireScopeKeyring(
+                      t.payload_scope === "space" ? "space" : "circle",
+                      t.payload_scope === "space" ? null : t.payload_scope_id
+                    );
+                    const plain = await srcRing.decryptEpoch<unknown>(
+                      t.entity_type,
+                      t.id,
+                      t.key_epoch,
+                      fromBase64(t.payload_ct_b64)
+                    );
+                    const enc = await targetRing.encryptCurrent(t.entity_type, t.id, plain);
+                    const entry = { id: t.id, payload_ct_b64: toBase64(enc.ciphertext) };
+                    if (t.entity_type === "method") mEncs.push(entry);
+                    else rEncs.push(entry);
+                  }
                   await api.circles.changeGoalVisibility(spaceId, selectedGoal.id, {
                     visibility,
                     circle_id: circleId,
@@ -1255,6 +1276,8 @@ export function SpaceShell({
                     goal_payload_ct_b64: toBase64(gEnc.ciphertext),
                     methods: mEncs,
                     local_resources: rEncs,
+                    contribution_notes: [],
+                    expected_version: selectedGoal.version,
                   });
                   await refreshGraph();
                 })

@@ -26,9 +26,20 @@ pub struct TrashItemDto {
     pub payload_scope_id: Uuid,
     pub payload_ct_b64: String,
     pub deleted_at: DateTime<Utc>,
+    /// Owning goal of a trashed method / local resource (M14: lets a visibility
+    /// change re-encrypt trashed children too). Null for goals and shared resources.
+    pub parent_goal_id: Option<Uuid>,
 }
 
-type TrashRow = (Uuid, i32, ScopeType, Uuid, Vec<u8>, DateTime<Utc>);
+type TrashRow = (
+    Uuid,
+    i32,
+    ScopeType,
+    Uuid,
+    Vec<u8>,
+    DateTime<Utc>,
+    Option<Uuid>,
+);
 
 pub async fn list_trash(
     State(state): State<AppState>,
@@ -48,7 +59,7 @@ pub async fn list_trash(
         SELECT id, key_epoch,
                CASE WHEN visibility = 'space' THEN 'space'::scope_type ELSE 'circle'::scope_type END,
                CASE WHEN visibility = 'space' THEN space_id ELSE circle_id END,
-               payload_ct, deleted_at
+               payload_ct, deleted_at, NULL::uuid
         FROM goals WHERE space_id = $1 AND deleted_at IS NOT NULL
         ORDER BY deleted_at DESC LIMIT 100
         "#,
@@ -61,7 +72,7 @@ pub async fn list_trash(
         SELECT m.id, m.key_epoch,
                CASE WHEN g.visibility = 'space' THEN 'space'::scope_type ELSE 'circle'::scope_type END,
                CASE WHEN g.visibility = 'space' THEN g.space_id ELSE g.circle_id END,
-               m.payload_ct, m.deleted_at
+               m.payload_ct, m.deleted_at, m.goal_id
         FROM methods m JOIN goals g ON g.id = m.goal_id
         WHERE m.space_id = $1 AND m.deleted_at IS NOT NULL
         ORDER BY m.deleted_at DESC LIMIT 100
@@ -72,8 +83,11 @@ pub async fn list_trash(
     .await?;
     let resources: Vec<TrashRow> = sqlx::query_as(
         r#"
-        SELECT id, key_epoch, payload_scope, payload_scope_id, payload_ct, deleted_at
-        FROM resources WHERE space_id = $1 AND deleted_at IS NOT NULL
+        SELECT r.id, r.key_epoch, r.payload_scope, r.payload_scope_id, r.payload_ct, r.deleted_at,
+               CASE WHEN r.is_shared THEN NULL
+                    WHEN EXISTS (SELECT 1 FROM goals g WHERE g.id = r.scope_goal_id)
+                    THEN r.scope_goal_id END
+        FROM resources r WHERE r.space_id = $1 AND r.deleted_at IS NOT NULL
         ORDER BY deleted_at DESC LIMIT 100
         "#,
     )
@@ -87,7 +101,8 @@ pub async fn list_trash(
         ("method", methods),
         ("resource", resources),
     ] {
-        for (id, key_epoch, payload_scope, payload_scope_id, ct, deleted_at) in rows {
+        for (id, key_epoch, payload_scope, payload_scope_id, ct, deleted_at, parent_goal_id) in rows
+        {
             items.push(TrashItemDto {
                 entity_type: kind,
                 id,
@@ -96,6 +111,7 @@ pub async fn list_trash(
                 payload_scope_id,
                 payload_ct_b64: encode_b64(&ct),
                 deleted_at,
+                parent_goal_id,
             });
         }
     }

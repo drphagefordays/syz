@@ -8,7 +8,8 @@ export type StewardActionType =
   | "delete_space"
   | "shred_circle"
   | "remove_steward"
-  | "demote_steward";
+  | "demote_steward"
+  | "promote_steward";
 
 export interface AuthMeDto {
   user_id: string;
@@ -53,6 +54,8 @@ export interface KeyEnvelopeDto {
   recipient_membership_id: string;
   wrapped_by_membership_id: string;
   wrapped_by_sig_pub_b64: string;
+  /** Signer's membership status; envelopes from revoked signers stay listed (C4). */
+  wrapped_by_status: MembershipStatus;
   wrapped_key_b64: string;
   signature_b64: string;
 }
@@ -133,6 +136,8 @@ export interface StewardApprovalDto {
   steward_membership_id: string;
   key_epoch: number;
   reason_ct_b64: string;
+  /** Role the vote binds to (promote_steward / demote_steward); null otherwise. */
+  new_role: MemberRole | null;
   expires_at: string;
   created_at: string;
 }
@@ -407,8 +412,13 @@ export interface TrashItemDto {
   entity_type: "goal" | "method" | "resource";
   id: string;
   key_epoch: number;
+  /** Key scope of the ciphertext (space key, or the circle key of payload_scope_id). */
+  payload_scope: ScopeType;
+  payload_scope_id: string;
   payload_ct_b64: string;
   deleted_at: string;
+  /** Owning goal of a trashed method / local resource; null for goals and shared resources. */
+  parent_goal_id: string | null;
 }
 
 export interface ActivityEventDto {

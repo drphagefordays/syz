@@ -24,7 +24,7 @@ import {
   UserPlus,
 } from "lucide-react";
 import { useEffect, useState, type FormEvent } from "react";
-import { api } from "../../api/client.ts";
+import { api, ApiClientError } from "../../api/client.ts";
 import type {
   DecryptedAliasPayload,
   DecryptedInviteLabel,
@@ -332,8 +332,39 @@ export function MembersPanel({
     setStatusMsg(null);
     setBusy(true);
     try {
-      await api.memberships.updateRole(space.space_id, membershipId, nextRole);
-      setStatusMsg(`Updated role to ${nextRole}.`);
+      try {
+        await api.memberships.updateRole(space.space_id, membershipId, nextRole);
+        setStatusMsg(`Updated role to ${nextRole}.`);
+      } catch (err) {
+        // With two or more stewards, adding another steward needs a second steward's
+        // cosign (the server refuses a unilateral promotion).
+        if (
+          nextRole === "steward" &&
+          err instanceof ApiClientError &&
+          err.code === "QUORUM_REQUIRED"
+        ) {
+          const { keyEpoch, ciphertext } = await keyring.encryptCurrent(
+            "steward_approval",
+            membershipId,
+            { reason: "Promote to steward" }
+          );
+          const res = await api.approvals.cast(space.space_id, {
+            action_type: "promote_steward",
+            target_id: membershipId,
+            new_role: "steward",
+            key_epoch: keyEpoch,
+            reason_ct_b64: toBase64(ciphertext),
+          });
+          setStatusMsg(
+            res.executed
+              ? "Promoted to steward (quorum met)."
+              : `Promotion cosign recorded (${res.approvals_count}/${res.required_count}). A second steward must confirm by making the same change.`
+          );
+          await qc.invalidateQueries({ queryKey: ["approvals", space.space_id] });
+        } else {
+          throw err;
+        }
+      }
       await qc.invalidateQueries({ queryKey: ["memberships", space.space_id] });
       await qc.invalidateQueries({ queryKey: ["space", space.space_id] });
     } catch (err) {
@@ -592,6 +623,7 @@ export function MembersPanel({
     (a) =>
       a.action_type === "remove_steward" ||
       a.action_type === "demote_steward" ||
+      a.action_type === "promote_steward" ||
       a.action_type === "shred_circle"
   );
   const nowMs = Date.now();
