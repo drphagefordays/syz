@@ -47,6 +47,27 @@ pub async fn begin_space_tx(
     user_id: Uuid,
     space_id: Uuid,
 ) -> ApiResult<(Transaction<'_, Postgres>, ActiveMembership)> {
+    begin_space_tx_inner(pool, user_id, space_id, false).await
+}
+
+/// Like [`begin_space_tx`] but takes the per-space write lock BEFORE reading the
+/// membership and key epoch. Every key rotation holds the same lock, so all epoch
+/// checks in a write transaction see a stable epoch (M8: no TOCTOU between the epoch
+/// check and the write).
+pub async fn begin_space_write_tx(
+    pool: &PgPool,
+    user_id: Uuid,
+    space_id: Uuid,
+) -> ApiResult<(Transaction<'_, Postgres>, ActiveMembership)> {
+    begin_space_tx_inner(pool, user_id, space_id, true).await
+}
+
+async fn begin_space_tx_inner(
+    pool: &PgPool,
+    user_id: Uuid,
+    space_id: Uuid,
+    write_lock: bool,
+) -> ApiResult<(Transaction<'_, Postgres>, ActiveMembership)> {
     let mut tx = pool.begin().await?;
     sqlx::query(
         "SELECT set_config('app.current_user_id', $1, true), set_config('app.current_space_id', $2, true), set_config('statement_timeout', $3, true)",
@@ -56,6 +77,10 @@ pub async fn begin_space_tx(
     .bind(STATEMENT_TIMEOUT)
     .execute(&mut *tx)
     .await?;
+
+    if write_lock {
+        crate::domain::graph::lock_space_graph(&mut tx, space_id).await?;
+    }
 
     let row: Option<(Uuid, MemberRole, i32)> = sqlx::query_as(
         r#"

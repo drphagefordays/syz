@@ -8,7 +8,8 @@ use uuid::Uuid;
 
 use crate::{
     db::{
-        begin_space_tx, ensure_current_epoch, record_activity, required_steward_quorum, AppState,
+        begin_space_tx, begin_space_write_tx, ensure_current_epoch, record_activity,
+        required_steward_quorum, AppState,
     },
     domain::graph::lock_space_graph,
     error::{ApiError, ApiResult},
@@ -128,7 +129,7 @@ pub async fn cast_approval(
     Path(space_id): Path<Uuid>,
     Json(req): Json<CastApprovalRequest>,
 ) -> ApiResult<Json<CastApprovalResponse>> {
-    let (mut tx, me) = begin_space_tx(&state.pool, session.user_id, space_id).await?;
+    let (mut tx, me) = begin_space_write_tx(&state.pool, session.user_id, space_id).await?;
     require_permission(me.role, Permission::CastStewardQuorum)?;
     ensure_current_epoch(me.current_space_epoch, req.key_epoch)?;
     let reason_ct = decode_b64(&req.reason_ct_b64, "reason_ct_b64")?;

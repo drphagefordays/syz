@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
-    db::{begin_space_tx, record_activity, AppState},
+    db::{begin_space_tx, begin_space_write_tx, record_activity, AppState},
     error::{ApiError, ApiResult},
     middleware::auth::AuthSession,
     models::{
@@ -117,7 +117,7 @@ pub async fn rotate_epoch(
     Path(space_id): Path<Uuid>,
     Json(req): Json<RotateEpochRequest>,
 ) -> ApiResult<Json<RotateEpochResponse>> {
-    let (mut tx, me) = begin_space_tx(&state.pool, session.user_id, space_id).await?;
+    let (mut tx, me) = begin_space_write_tx(&state.pool, session.user_id, space_id).await?;
     require_permission(me.role, Permission::RotateKeys)?;
 
     // Serialize epoch rotations per space
@@ -241,7 +241,7 @@ pub async fn reencrypt_space_and_prune(
     Path(space_id): Path<Uuid>,
     Json(req): Json<ReencryptSpacePayloadRequest>,
 ) -> ApiResult<Json<ReencryptResponse>> {
-    let (mut tx, me) = begin_space_tx(&state.pool, session.user_id, space_id).await?;
+    let (mut tx, me) = begin_space_write_tx(&state.pool, session.user_id, space_id).await?;
     require_permission(me.role, Permission::RotateKeys)?;
     if req.key_epoch != me.current_space_epoch {
         return Err(ApiError::key_epoch_stale(

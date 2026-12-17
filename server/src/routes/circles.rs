@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
-    db::{begin_space_tx, ensure_current_epoch, record_activity, AppState},
+    db::{begin_space_tx, begin_space_write_tx, ensure_current_epoch, record_activity, AppState},
     domain::{
         graph::{lock_space_graph, recompute_space_readiness},
         validate::{
@@ -173,7 +173,7 @@ pub async fn create_circle(
     Path(space_id): Path<Uuid>,
     Json(req): Json<CreateCircleRequest>,
 ) -> ApiResult<(StatusCode, Json<CircleDto>)> {
-    let (mut tx, me) = begin_space_tx(&state.pool, session.user_id, space_id).await?;
+    let (mut tx, me) = begin_space_write_tx(&state.pool, session.user_id, space_id).await?;
     require_permission(me.role, Permission::ApproveMembers)?;
 
     let payload_scope = if req.is_restricted {
@@ -347,7 +347,7 @@ pub async fn add_circle_member(
     Path((space_id, circle_id)): Path<(Uuid, Uuid)>,
     Json(req): Json<AddCircleMemberRequest>,
 ) -> ApiResult<StatusCode> {
-    let (mut tx, me) = begin_space_tx(&state.pool, session.user_id, space_id).await?;
+    let (mut tx, me) = begin_space_write_tx(&state.pool, session.user_id, space_id).await?;
     require_permission(me.role, Permission::ApproveMembers)?;
 
     lock_space_graph(&mut tx, space_id).await?;
@@ -398,7 +398,7 @@ pub async fn remove_circle_member(
     session: AuthSession,
     Path((space_id, circle_id, membership_id)): Path<(Uuid, Uuid, Uuid)>,
 ) -> ApiResult<StatusCode> {
-    let (mut tx, me) = begin_space_tx(&state.pool, session.user_id, space_id).await?;
+    let (mut tx, me) = begin_space_write_tx(&state.pool, session.user_id, space_id).await?;
     require_permission(me.role, Permission::RemoveMembers)?;
 
     lock_space_graph(&mut tx, space_id).await?;
@@ -432,7 +432,7 @@ pub async fn change_goal_visibility(
     Path((space_id, goal_id)): Path<(Uuid, Uuid)>,
     Json(req): Json<ChangeGoalVisibilityRequest>,
 ) -> ApiResult<StatusCode> {
-    let (mut tx, me) = begin_space_tx(&state.pool, session.user_id, space_id).await?;
+    let (mut tx, me) = begin_space_write_tx(&state.pool, session.user_id, space_id).await?;
     require_permission(me.role, Permission::EditGraph)?;
 
     let _ = fetch_goal_dto(&mut tx, space_id, goal_id).await?;

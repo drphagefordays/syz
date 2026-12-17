@@ -235,14 +235,18 @@ BEGIN
 END;
 $$;
 
-CREATE OR REPLACE FUNCTION syz_load_readiness_nodes(p_space_id uuid)
+-- Return type gains is_space_visible (M11: impact counts only space-visible
+-- descendants), so the function must be dropped and re-created.
+DROP FUNCTION IF EXISTS syz_load_readiness_nodes(uuid);
+CREATE FUNCTION syz_load_readiness_nodes(p_space_id uuid)
 RETURNS TABLE (
   goal_id uuid,
   status goal_status,
   has_blocking_objection boolean,
   has_missing_unproduced_input boolean,
   current_readiness derived_readiness,
-  current_impact int
+  current_impact int,
+  is_space_visible boolean
 )
 LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = public, pg_temp AS $$
 BEGIN
@@ -286,9 +290,16 @@ BEGIN
           AND r.produced_by_goal_id IS NULL
           AND r.status <> 'available'
       )
+      -- H14: an Active goal whose last active method was dropped/deleted is not Ready.
+      OR (g.status = 'active' AND NOT EXISTS (
+        SELECT 1 FROM methods m
+        WHERE m.goal_id = g.id AND m.deleted_at IS NULL
+          AND m.status IN ('active_required', 'completed')
+      ))
     ) AS has_missing_unproduced_input,
     g.derived_readiness,
-    g.downstream_impact
+    g.downstream_impact,
+    (g.visibility = 'space') AS is_space_visible
   FROM goals g
   WHERE g.space_id = p_space_id AND g.deleted_at IS NULL;
 END;
@@ -1042,3 +1053,40 @@ END;
 $$;
 REVOKE ALL ON FUNCTION syz_after_goal_scope_change(uuid, uuid) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION syz_after_goal_scope_change(uuid, uuid) TO syz_app;
+
+-- H6: after restoring a goal/method/resource, is the goal now on a blocking cycle?
+-- Considers every live blocking link in the space (including restricted ones) and
+-- returns only a boolean, so nothing about invisible nodes is disclosed.
+CREATE OR REPLACE FUNCTION syz_goal_on_cycle(p_space_id uuid, p_goal_id uuid)
+RETURNS boolean
+LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = public, pg_temp AS $$
+DECLARE
+  v_found boolean;
+BEGIN
+  PERFORM syz_assert_space_context(p_space_id, false);
+  WITH RECURSIVE unified_edges AS (
+    SELECT ge.upstream_goal_id AS src, ge.downstream_goal_id AS dst
+    FROM goal_edges ge
+    JOIN goals gu ON gu.id = ge.upstream_goal_id AND gu.deleted_at IS NULL
+    JOIN goals gd ON gd.id = ge.downstream_goal_id AND gd.deleted_at IS NULL
+    WHERE ge.space_id = p_space_id AND ge.edge_type IN ('feeds', 'depends_on')
+    UNION
+    SELECT r.produced_by_goal_id, m.goal_id
+    FROM resources r
+    JOIN goals gu ON gu.id = r.produced_by_goal_id AND gu.deleted_at IS NULL
+    JOIN method_resource_requirements mrr ON mrr.resource_id = r.id AND mrr.is_required = true
+    JOIN methods m ON m.id = mrr.method_id AND m.status = 'active_required' AND m.deleted_at IS NULL
+    JOIN goals gd ON gd.id = m.goal_id AND gd.deleted_at IS NULL
+    WHERE r.space_id = p_space_id AND r.deleted_at IS NULL AND r.produced_by_goal_id IS NOT NULL
+  ),
+  reachable(node_id) AS (
+    SELECT dst FROM unified_edges WHERE src = p_goal_id
+    UNION
+    SELECT ue.dst FROM unified_edges ue JOIN reachable rc ON ue.src = rc.node_id
+  )
+  SELECT EXISTS (SELECT 1 FROM reachable WHERE node_id = p_goal_id) INTO v_found;
+  RETURN COALESCE(v_found, false);
+END;
+$$;
+REVOKE ALL ON FUNCTION syz_goal_on_cycle(uuid, uuid) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION syz_goal_on_cycle(uuid, uuid) TO syz_app;

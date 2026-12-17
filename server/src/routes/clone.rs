@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
-    db::{begin_space_tx, ensure_current_epoch, record_activity, AppState},
+    db::{begin_space_tx, begin_space_write_tx, ensure_current_epoch, record_activity, AppState},
     domain::graph::{
         ensure_no_cycle, ensure_publish_strict, lock_space_graph, recompute_space_readiness,
     },
@@ -383,7 +383,7 @@ pub async fn clone_batch(
         ));
     }
 
-    let (mut tx, me) = begin_space_tx(&state.pool, session.user_id, space_id).await?;
+    let (mut tx, me) = begin_space_write_tx(&state.pool, session.user_id, space_id).await?;
     require_permission(me.role, Permission::EditGraph)?;
     lock_space_graph(&mut tx, space_id).await?;
 

@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
-    db::{begin_space_tx, record_activity, AppState},
+    db::{begin_space_tx, begin_space_write_tx, record_activity, AppState},
     domain::graph::{ensure_no_cycle, lock_space_graph, recompute_space_readiness},
     error::{ApiError, ApiResult},
     middleware::auth::AuthSession,
@@ -82,7 +82,7 @@ pub async fn create_edge(
         ));
     }
 
-    let (mut tx, me) = begin_space_tx(&state.pool, session.user_id, space_id).await?;
+    let (mut tx, me) = begin_space_write_tx(&state.pool, session.user_id, space_id).await?;
     require_permission(me.role, Permission::EditGraph)?;
     lock_space_graph(&mut tx, space_id).await?;
 
@@ -151,7 +151,7 @@ pub async fn delete_edge(
     session: AuthSession,
     Path((space_id, edge_id)): Path<(Uuid, Uuid)>,
 ) -> ApiResult<StatusCode> {
-    let (mut tx, me) = begin_space_tx(&state.pool, session.user_id, space_id).await?;
+    let (mut tx, me) = begin_space_write_tx(&state.pool, session.user_id, space_id).await?;
     require_permission(me.role, Permission::EditGraph)?;
     lock_space_graph(&mut tx, space_id).await?;
 

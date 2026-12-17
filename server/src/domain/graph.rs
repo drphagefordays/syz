@@ -17,6 +17,9 @@ pub struct SkeletonNode {
     pub has_missing_unproduced_input: bool,
     pub current_readiness: DerivedReadiness,
     pub current_impact: i32,
+    /// Only space-visible descendants count towards `downstream_impact` (M11), so the
+    /// stored number never reveals how many restricted goals hang below a node.
+    pub is_space_visible: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -27,9 +30,11 @@ pub struct SkeletonEdge {
     pub resource_is_available: bool,
 }
 
-/// Acquires a transaction-scoped advisory lock serializing graph mutations per space.
+/// Acquires a transaction-scoped advisory lock serializing graph mutations, governance
+/// and key rotation per space. 64-bit key (M9: `hashtext` is only 32 bits, so distinct
+/// spaces collided after ~2^16 spaces by the birthday bound). Re-entrant within a tx.
 pub async fn lock_space_graph(tx: &mut Transaction<'_, Postgres>, space_id: Uuid) -> ApiResult<()> {
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1::text))")
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('syz-space:' || $1::text, 0))")
         .bind(space_id.to_string())
         .execute(&mut **tx)
         .await?;
@@ -67,15 +72,28 @@ pub async fn ensure_publish_strict(
     space_id: Uuid,
     goal_id: Uuid,
 ) -> ApiResult<()> {
+    ensure_publish_rules(tx, space_id, goal_id, false).await
+}
+
+/// Publish-strict rules (H14). `allow_completed_methods` is used when re-activating a
+/// goal that was published before (Paused/Hibernated/Completed/Archived -> Active):
+/// completed methods then count towards "has a method".
+pub async fn ensure_publish_rules(
+    tx: &mut Transaction<'_, Postgres>,
+    space_id: Uuid,
+    goal_id: Uuid,
+    allow_completed_methods: bool,
+) -> ApiResult<()> {
     let active_count: i64 = sqlx::query_scalar(
         r#"
         SELECT COUNT(*) FROM methods
-        WHERE space_id = $1 AND goal_id = $2
-          AND status = 'active_required' AND deleted_at IS NULL
+        WHERE space_id = $1 AND goal_id = $2 AND deleted_at IS NULL
+          AND (status = 'active_required' OR ($3 AND status = 'completed'))
         "#,
     )
     .bind(space_id)
     .bind(goal_id)
+    .bind(allow_completed_methods)
     .fetch_one(&mut **tx)
     .await?;
 
@@ -120,7 +138,8 @@ pub async fn recompute_space_readiness(
     tx: &mut Transaction<'_, Postgres>,
     space_id: Uuid,
 ) -> ApiResult<()> {
-    let node_rows: Vec<(Uuid, GoalStatus, bool, bool, DerivedReadiness, i32)> =
+    #[allow(clippy::type_complexity)]
+    let node_rows: Vec<(Uuid, GoalStatus, bool, bool, DerivedReadiness, i32, bool)> =
         sqlx::query_as("SELECT * FROM syz_load_readiness_nodes($1)")
             .bind(space_id)
             .fetch_all(&mut **tx)
@@ -146,6 +165,7 @@ pub async fn recompute_space_readiness(
                 has_missing_unproduced_input,
                 current_readiness,
                 current_impact,
+                is_space_visible,
             )| {
                 SkeletonNode {
                     goal_id,
@@ -154,6 +174,7 @@ pub async fn recompute_space_readiness(
                     has_missing_unproduced_input,
                     current_readiness,
                     current_impact,
+                    is_space_visible,
                 }
             },
         )
@@ -291,28 +312,48 @@ pub fn compute_readiness_and_impact(
         readiness_map.insert(id, r);
     }
 
-    // Reverse pass: deduplicated descendant count (diamond DAGs don't double count)
-    let mut descendants: HashMap<Uuid, HashSet<Uuid>> = HashMap::with_capacity(nodes.len());
-    for &id in topo.iter().rev() {
-        let mut set = HashSet::new();
-        if let Some(children) = outgoing.get(&id) {
-            for &child in children {
-                set.insert(child);
-                if let Some(child_desc) = descendants.get(&child) {
-                    set.extend(child_desc.iter().copied());
-                }
+    // Descendant count per node by an O(V + E) traversal per node, reusing one
+    // generation-stamped visited array (H11: no per-node HashSet, O(V) memory).
+    let index: HashMap<Uuid, usize> = nodes
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (n.goal_id, i))
+        .collect();
+    let adjacency: Vec<Vec<usize>> = nodes
+        .iter()
+        .map(|n| {
+            outgoing
+                .get(&n.goal_id)
+                .map(|c| c.iter().filter_map(|id| index.get(id).copied()).collect())
+                .unwrap_or_default()
+        })
+        .collect();
+    let mut stamp = vec![0u32; nodes.len()];
+    let mut stack: Vec<usize> = Vec::new();
+    let mut impact = vec![0i32; nodes.len()];
+    for (start, slot) in impact.iter_mut().enumerate() {
+        let gen = start as u32 + 1;
+        stamp[start] = gen;
+        stack.clear();
+        stack.extend(adjacency[start].iter().copied());
+        let mut count = 0i32;
+        while let Some(v) = stack.pop() {
+            if stamp[v] == gen {
+                continue;
             }
+            stamp[v] = gen;
+            if nodes[v].is_space_visible {
+                count += 1;
+            }
+            stack.extend(adjacency[v].iter().copied());
         }
-        descendants.insert(id, set);
+        *slot = count;
     }
 
     nodes
         .iter()
-        .map(|n| {
-            let r = readiness_map[&n.goal_id];
-            let imp = descendants[&n.goal_id].len() as i32;
-            (n.goal_id, (r, imp))
-        })
+        .enumerate()
+        .map(|(i, n)| (n.goal_id, (readiness_map[&n.goal_id], impact[i])))
         .collect()
 }
 
@@ -328,7 +369,29 @@ mod tests {
             has_missing_unproduced_input: false,
             current_readiness: DerivedReadiness::Ready,
             current_impact: 0,
+            is_space_visible: true,
         }
+    }
+
+    #[test]
+    fn impact_ignores_hidden_descendants() {
+        let mut hidden = mk_node(2, GoalStatus::Active);
+        hidden.is_space_visible = false;
+        let nodes = vec![
+            mk_node(1, GoalStatus::Active),
+            hidden,
+            mk_node(3, GoalStatus::Active),
+        ];
+        let edge = |a: u128, b: u128| SkeletonEdge {
+            upstream_id: Uuid::from_u128(a),
+            downstream_id: Uuid::from_u128(b),
+            requires_resource_available: false,
+            resource_is_available: false,
+        };
+        let res = compute_readiness_and_impact(&nodes, &[edge(1, 2), edge(2, 3)]);
+        // 1 -> (hidden 2) -> 3: only node 3 counts.
+        assert_eq!(res[&Uuid::from_u128(1)].1, 1);
+        assert_eq!(res[&Uuid::from_u128(2)].1, 1);
     }
 
     #[test]

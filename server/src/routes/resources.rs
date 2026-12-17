@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
-    db::{begin_space_tx, ensure_current_epoch, record_activity, AppState},
+    db::{begin_space_tx, begin_space_write_tx, ensure_current_epoch, record_activity, AppState},
     domain::graph::{ensure_no_cycle, lock_space_graph, recompute_space_readiness},
     error::{ApiError, ApiResult},
     middleware::auth::AuthSession,
@@ -193,7 +193,7 @@ pub async fn create_resource(
     Path(space_id): Path<Uuid>,
     Json(req): Json<CreateResourceRequest>,
 ) -> ApiResult<(StatusCode, Json<ResourceDto>)> {
-    let (mut tx, me) = begin_space_tx(&state.pool, session.user_id, space_id).await?;
+    let (mut tx, me) = begin_space_write_tx(&state.pool, session.user_id, space_id).await?;
     require_permission(me.role, Permission::EditGraph)?;
 
     // Explicit sharing: every new resource starts local (is_shared = false) encrypted under its goal's scope.
@@ -285,7 +285,7 @@ pub async fn update_resource(
     Path((space_id, resource_id)): Path<(Uuid, Uuid)>,
     Json(req): Json<UpdateResourceRequest>,
 ) -> ApiResult<StatusCode> {
-    let (mut tx, me) = begin_space_tx(&state.pool, session.user_id, space_id).await?;
+    let (mut tx, me) = begin_space_write_tx(&state.pool, session.user_id, space_id).await?;
     require_permission(me.role, Permission::EditGraph)?;
 
     let row: Option<(ScopeType, Uuid, i32)> = sqlx::query_as(
@@ -372,7 +372,7 @@ pub async fn share_resource(
     Path((space_id, resource_id)): Path<(Uuid, Uuid)>,
     Json(req): Json<ShareResourceRequest>,
 ) -> ApiResult<StatusCode> {
-    let (mut tx, me) = begin_space_tx(&state.pool, session.user_id, space_id).await?;
+    let (mut tx, me) = begin_space_write_tx(&state.pool, session.user_id, space_id).await?;
     require_permission(me.role, Permission::EditGraph)?;
     ensure_current_epoch(me.current_space_epoch, req.key_epoch)?;
     let ct = decode_b64(&req.payload_ct_b64, "payload_ct_b64")?;
@@ -426,7 +426,7 @@ pub async fn promote_to_goal(
     Path((space_id, resource_id)): Path<(Uuid, Uuid)>,
     Json(req): Json<PromoteResourceRequest>,
 ) -> ApiResult<(StatusCode, Json<PromoteResourceResponse>)> {
-    let (mut tx, me) = begin_space_tx(&state.pool, session.user_id, space_id).await?;
+    let (mut tx, me) = begin_space_write_tx(&state.pool, session.user_id, space_id).await?;
     require_permission(me.role, Permission::EditGraph)?;
     lock_space_graph(&mut tx, space_id).await?;
 
@@ -534,7 +534,7 @@ pub async fn soft_delete_resource(
     session: AuthSession,
     Path((space_id, resource_id)): Path<(Uuid, Uuid)>,
 ) -> ApiResult<StatusCode> {
-    let (mut tx, me) = begin_space_tx(&state.pool, session.user_id, space_id).await?;
+    let (mut tx, me) = begin_space_write_tx(&state.pool, session.user_id, space_id).await?;
     require_permission(me.role, Permission::EditGraph)?;
     lock_space_graph(&mut tx, space_id).await?;
     sqlx::query("SELECT set_config('app.include_deleted', 'true', true)")
@@ -562,7 +562,7 @@ pub async fn shred_resource(
     session: AuthSession,
     Path((space_id, resource_id)): Path<(Uuid, Uuid)>,
 ) -> ApiResult<StatusCode> {
-    let (mut tx, me) = begin_space_tx(&state.pool, session.user_id, space_id).await?;
+    let (mut tx, me) = begin_space_write_tx(&state.pool, session.user_id, space_id).await?;
     if me.role != MemberRole::Steward {
         require_permission(me.role, Permission::EditGraph)?;
     }

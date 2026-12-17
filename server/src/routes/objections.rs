@@ -9,7 +9,8 @@ use uuid::Uuid;
 
 use crate::{
     db::{
-        begin_space_tx, ensure_current_epoch, record_activity, required_steward_quorum, AppState,
+        begin_space_tx, begin_space_write_tx, ensure_current_epoch, record_activity,
+        required_steward_quorum, AppState,
     },
     domain::{
         graph::{lock_space_graph, recompute_space_readiness},
@@ -406,7 +407,7 @@ pub async fn create_objection(
     Path(space_id): Path<Uuid>,
     Json(req): Json<CreateObjectionRequest>,
 ) -> ApiResult<(StatusCode, Json<ObjectionDto>)> {
-    let (mut tx, me) = begin_space_tx(&state.pool, session.user_id, space_id).await?;
+    let (mut tx, me) = begin_space_write_tx(&state.pool, session.user_id, space_id).await?;
     require_permission(me.role, Permission::RaiseObjection)?;
     let payload_ct = decode_b64(&req.payload_ct_b64, "payload_ct_b64")?;
     check_review_due(req.review_due_at)?;
@@ -552,7 +553,7 @@ pub async fn update_objection(
     Path((space_id, objection_id)): Path<(Uuid, Uuid)>,
     Json(req): Json<UpdateObjectionRequest>,
 ) -> ApiResult<StatusCode> {
-    let (mut tx, me) = begin_space_tx(&state.pool, session.user_id, space_id).await?;
+    let (mut tx, me) = begin_space_write_tx(&state.pool, session.user_id, space_id).await?;
     require_permission(me.role, Permission::RaiseObjection)?;
     lock_space_graph(&mut tx, space_id).await?;
     let _ = refresh_overdue_objections(&mut tx, space_id).await?;
@@ -736,7 +737,7 @@ pub async fn soft_delete_objection(
     session: AuthSession,
     Path((space_id, objection_id)): Path<(Uuid, Uuid)>,
 ) -> ApiResult<StatusCode> {
-    let (mut tx, me) = begin_space_tx(&state.pool, session.user_id, space_id).await?;
+    let (mut tx, me) = begin_space_write_tx(&state.pool, session.user_id, space_id).await?;
     require_permission(me.role, Permission::RaiseObjection)?;
     lock_space_graph(&mut tx, space_id).await?;
 

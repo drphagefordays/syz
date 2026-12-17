@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
-    db::{begin_space_tx, ensure_current_epoch, record_activity, AppState},
+    db::{begin_space_tx, begin_space_write_tx, ensure_current_epoch, record_activity, AppState},
     error::{ApiError, ApiResult},
     middleware::auth::AuthSession,
     models::{decode_b64, encode_b64, ContributionStatus, ResourceKind, ResourceStatus},
@@ -122,7 +122,7 @@ pub async fn upsert_contribution(
     Path((space_id, method_id)): Path<(Uuid, Uuid)>,
     Json(req): Json<UpsertContributionRequest>,
 ) -> ApiResult<Json<UpsertContributionResponse>> {
-    let (mut tx, me) = begin_space_tx(&state.pool, session.user_id, space_id).await?;
+    let (mut tx, me) = begin_space_write_tx(&state.pool, session.user_id, space_id).await?;
     require_permission(me.role, Permission::ClaimContribution)?;
 
     let method_row: Option<(Uuid, i32, Option<i32>)> = sqlx::query_as(

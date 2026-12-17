@@ -9,7 +9,8 @@ use uuid::Uuid;
 
 use crate::{
     db::{
-        begin_space_tx, ensure_current_epoch, record_activity, required_steward_quorum, AppState,
+        begin_space_tx, begin_space_write_tx, ensure_current_epoch, record_activity,
+        required_steward_quorum, AppState,
     },
     domain::{
         graph::lock_space_graph,
@@ -158,7 +159,7 @@ pub async fn approve_membership(
     Path((space_id, membership_id)): Path<(Uuid, Uuid)>,
     Json(req): Json<ApproveMembershipRequest>,
 ) -> ApiResult<StatusCode> {
-    let (mut tx, me) = begin_space_tx(&state.pool, session.user_id, space_id).await?;
+    let (mut tx, me) = begin_space_write_tx(&state.pool, session.user_id, space_id).await?;
     require_permission(me.role, Permission::ApproveMembers)?;
 
     lock_space_graph(&mut tx, space_id).await?;
@@ -291,7 +292,7 @@ pub async fn update_my_alias(
     Path(space_id): Path<Uuid>,
     Json(req): Json<UpdateMyAliasRequest>,
 ) -> ApiResult<StatusCode> {
-    let (mut tx, me) = begin_space_tx(&state.pool, session.user_id, space_id).await?;
+    let (mut tx, me) = begin_space_write_tx(&state.pool, session.user_id, space_id).await?;
     ensure_current_epoch(me.current_space_epoch, req.key_epoch)?;
     let alias_ct = decode_b64(&req.alias_ct_b64, "alias_ct_b64")?;
 
@@ -314,7 +315,7 @@ pub async fn update_role(
     Path((space_id, membership_id)): Path<(Uuid, Uuid)>,
     Json(req): Json<UpdateRoleRequest>,
 ) -> ApiResult<StatusCode> {
-    let (mut tx, me) = begin_space_tx(&state.pool, session.user_id, space_id).await?;
+    let (mut tx, me) = begin_space_write_tx(&state.pool, session.user_id, space_id).await?;
     require_permission(me.role, Permission::ApproveMembers)?;
 
     lock_space_graph(&mut tx, space_id).await?;
@@ -382,7 +383,7 @@ pub async fn revoke_membership(
     session: AuthSession,
     Path((space_id, membership_id)): Path<(Uuid, Uuid)>,
 ) -> ApiResult<Json<RevokeMembershipResponse>> {
-    let (mut tx, me) = begin_space_tx(&state.pool, session.user_id, space_id).await?;
+    let (mut tx, me) = begin_space_write_tx(&state.pool, session.user_id, space_id).await?;
     require_permission(me.role, Permission::RemoveMembers)?;
     lock_space_graph(&mut tx, space_id).await?;
 

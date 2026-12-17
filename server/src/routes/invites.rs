@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 use crate::{
     db::{
-        begin_space_tx, begin_user_tx, ensure_current_epoch, record_activity,
+        begin_space_tx, begin_space_write_tx, begin_user_tx, ensure_current_epoch, record_activity,
         required_steward_quorum, AppState,
     },
     domain::validate::ensure_circles_visible,
@@ -78,7 +78,7 @@ pub async fn create_invite(
     Path(space_id): Path<Uuid>,
     Json(req): Json<CreateInviteRequest>,
 ) -> ApiResult<(StatusCode, Json<CreateInviteResponse>)> {
-    let (mut tx, me) = begin_space_tx(&state.pool, session.user_id, space_id).await?;
+    let (mut tx, me) = begin_space_write_tx(&state.pool, session.user_id, space_id).await?;
     require_permission(me.role, Permission::ManageInvites)?;
     ensure_current_epoch(me.current_space_epoch, req.key_epoch)?;
 
@@ -221,7 +221,7 @@ pub async fn revoke_invite(
     session: AuthSession,
     Path((space_id, invite_id)): Path<(Uuid, Uuid)>,
 ) -> ApiResult<StatusCode> {
-    let (mut tx, me) = begin_space_tx(&state.pool, session.user_id, space_id).await?;
+    let (mut tx, me) = begin_space_write_tx(&state.pool, session.user_id, space_id).await?;
     require_permission(me.role, Permission::ManageInvites)?;
 
     let updated = sqlx::query(

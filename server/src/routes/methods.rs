@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
-    db::{begin_space_tx, ensure_current_epoch, record_activity, AppState},
+    db::{begin_space_tx, begin_space_write_tx, ensure_current_epoch, record_activity, AppState},
     domain::{
         graph::{ensure_no_cycle, lock_space_graph, recompute_space_readiness},
         state_machine::validate_method_transition,
@@ -214,7 +214,7 @@ pub async fn create_method(
     Path((space_id, goal_id)): Path<(Uuid, Uuid)>,
     Json(req): Json<CreateMethodRequest>,
 ) -> ApiResult<(StatusCode, Json<MethodDto>)> {
-    let (mut tx, me) = begin_space_tx(&state.pool, session.user_id, space_id).await?;
+    let (mut tx, me) = begin_space_write_tx(&state.pool, session.user_id, space_id).await?;
     require_permission(me.role, Permission::EditGraph)?;
 
     let goal = fetch_goal_dto(&mut tx, space_id, goal_id).await?;
@@ -299,7 +299,7 @@ pub async fn update_method(
     Path((space_id, method_id)): Path<(Uuid, Uuid)>,
     Json(req): Json<UpdateMethodRequest>,
 ) -> ApiResult<StatusCode> {
-    let (mut tx, me) = begin_space_tx(&state.pool, session.user_id, space_id).await?;
+    let (mut tx, me) = begin_space_write_tx(&state.pool, session.user_id, space_id).await?;
     require_permission(me.role, Permission::EditGraph)?;
 
     let row: Option<(Uuid, MethodStatus, i32)> = sqlx::query_as(
@@ -416,7 +416,7 @@ pub async fn soft_delete_method(
     session: AuthSession,
     Path((space_id, method_id)): Path<(Uuid, Uuid)>,
 ) -> ApiResult<StatusCode> {
-    let (mut tx, me) = begin_space_tx(&state.pool, session.user_id, space_id).await?;
+    let (mut tx, me) = begin_space_write_tx(&state.pool, session.user_id, space_id).await?;
     require_permission(me.role, Permission::EditGraph)?;
     lock_space_graph(&mut tx, space_id).await?;
     sqlx::query("SELECT set_config('app.include_deleted', 'true', true)")
@@ -444,7 +444,7 @@ pub async fn shred_method(
     session: AuthSession,
     Path((space_id, method_id)): Path<(Uuid, Uuid)>,
 ) -> ApiResult<StatusCode> {
-    let (mut tx, me) = begin_space_tx(&state.pool, session.user_id, space_id).await?;
+    let (mut tx, me) = begin_space_write_tx(&state.pool, session.user_id, space_id).await?;
     if me.role != MemberRole::Steward {
         require_permission(me.role, Permission::EditGraph)?;
     }
@@ -468,7 +468,7 @@ pub async fn link_resource(
     Path((space_id, method_id)): Path<(Uuid, Uuid)>,
     Json(req): Json<LinkResourceRequest>,
 ) -> ApiResult<StatusCode> {
-    let (mut tx, me) = begin_space_tx(&state.pool, session.user_id, space_id).await?;
+    let (mut tx, me) = begin_space_write_tx(&state.pool, session.user_id, space_id).await?;
     require_permission(me.role, Permission::EditGraph)?;
     lock_space_graph(&mut tx, space_id).await?;
 
@@ -531,7 +531,7 @@ pub async fn unlink_resource(
     session: AuthSession,
     Path((space_id, method_id, resource_id)): Path<(Uuid, Uuid, Uuid)>,
 ) -> ApiResult<StatusCode> {
-    let (mut tx, me) = begin_space_tx(&state.pool, session.user_id, space_id).await?;
+    let (mut tx, me) = begin_space_write_tx(&state.pool, session.user_id, space_id).await?;
     require_permission(me.role, Permission::EditGraph)?;
     lock_space_graph(&mut tx, space_id).await?;
 
