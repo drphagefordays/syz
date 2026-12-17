@@ -1,0 +1,137 @@
+use std::sync::Arc;
+
+use sqlx::{PgPool, Postgres, Transaction};
+use uuid::Uuid;
+use webauthn_rs::Webauthn;
+
+use crate::{
+    config::Config,
+    error::{ApiError, ApiResult},
+    models::MemberRole,
+};
+
+#[derive(Clone)]
+pub struct AppState {
+    pub pool: PgPool,
+    pub webauthn: Arc<Webauthn>,
+    pub config: Arc<Config>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ActiveMembership {
+    pub id: Uuid,
+    pub role: MemberRole,
+    pub current_space_epoch: i32,
+}
+
+/// Begins a transaction scoped to the authenticated user (no space context).
+pub async fn begin_user_tx(pool: &PgPool, user_id: Uuid) -> ApiResult<Transaction<'_, Postgres>> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT set_config('app.current_user_id', $1, true)")
+        .bind(user_id.to_string())
+        .execute(&mut *tx)
+        .await?;
+    Ok(tx)
+}
+
+/// Begins a transaction scoped to both user and space, activating Postgres FORCE RLS,
+/// updates day-rounded `last_seen_day`, and verifies the caller is an active member.
+pub async fn begin_space_tx(
+    pool: &PgPool,
+    user_id: Uuid,
+    space_id: Uuid,
+) -> ApiResult<(Transaction<'_, Postgres>, ActiveMembership)> {
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        "SELECT set_config('app.current_user_id', $1, true), set_config('app.current_space_id', $2, true)",
+    )
+    .bind(user_id.to_string())
+    .bind(space_id.to_string())
+    .execute(&mut *tx)
+    .await?;
+
+    let row: Option<(Uuid, MemberRole, i32)> = sqlx::query_as(
+        r#"
+        SELECT sm.id, sm.role, s.current_key_epoch
+        FROM space_memberships sm
+        JOIN spaces s ON s.id = sm.space_id
+        WHERE sm.space_id = $1
+          AND sm.user_id = $2
+          AND sm.status = 'active'
+        "#,
+    )
+    .bind(space_id)
+    .bind(user_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    let Some((id, role, current_space_epoch)) = row else {
+        return Err(ApiError::Forbidden(
+            "You are not an active member of this space".to_string(),
+        ));
+    };
+
+    sqlx::query(
+        "UPDATE space_memberships SET last_seen_day = CURRENT_DATE WHERE id = $1 AND last_seen_day < CURRENT_DATE",
+    )
+    .bind(id)
+    .execute(&mut *tx)
+    .await?;
+
+    Ok((
+        tx,
+        ActiveMembership {
+            id,
+            role,
+            current_space_epoch,
+        },
+    ))
+}
+
+/// Rejects stale-epoch ciphertext writes so an offline tab cannot encrypt under a revoked key.
+pub fn ensure_current_epoch(expected: i32, provided: i32) -> ApiResult<()> {
+    if provided != expected {
+        return Err(ApiError::key_epoch_stale(expected, provided));
+    }
+    Ok(())
+}
+
+/// Returns LEAST(2, active_steward_count) for unified 2-steward quorum checks.
+pub async fn required_steward_quorum(
+    tx: &mut Transaction<'_, Postgres>,
+    space_id: Uuid,
+) -> ApiResult<(i64, i64)> {
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM space_memberships WHERE space_id = $1 AND status = 'active' AND role = 'steward'",
+    )
+    .bind(space_id)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok((count.clamp(1, 2), count))
+}
+
+pub async fn record_activity(
+    tx: &mut Transaction<'_, Postgres>,
+    space_id: Uuid,
+    actor_id: Uuid,
+    event_type: &str,
+    entity_type: &str,
+    entity_id: Uuid,
+    meta: serde_json::Value,
+) -> ApiResult<()> {
+    sqlx::query(
+        r#"
+        INSERT INTO activity_events (space_id, visibility, actor_id, event_type, entity_type, entity_id, meta_json)
+        VALUES ($1, 'space', $2, $3, $4, $5, $6)
+        "#,
+    )
+    .bind(space_id)
+    .bind(actor_id)
+    .bind(event_type)
+    .bind(entity_type)
+    .bind(entity_id)
+    .bind(meta)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}

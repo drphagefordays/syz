@@ -1,0 +1,140 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* Daylight high-contrast theme (outdoor / sunlight fieldwork) */
+:root {
+  --syz-bg-rgb: 248 250 252;
+  --syz-surface-rgb: 255 255 255;
+  --syz-surface-2-rgb: 241 245 249;
+  --syz-border-rgb: 203 213 225;
+  --syz-text-rgb: 15 23 42;
+  --syz-muted-rgb: 71 85 105;
+  --syz-cyan-rgb: 14 116 144;
+  --syz-cyan-ink-rgb: 8 51 68;
+  --syz-amber-rgb: 180 83 9;
+  --syz-amber-ink-rgb: 69 26 3;
+  --syz-magenta-rgb: 190 24 93;
+  --syz-magenta-ink-rgb: 80 7 36;
+  --syz-emerald-rgb: 4 120 87;
+  --syz-emerald-ink-rgb: 2 44 34;
+
+  --syz-bg: #f8fafc;
+  --syz-surface: #ffffff;
+  --syz-surface-2: #f1f5f9;
+  --syz-border: #cbd5e1;
+  --syz-text: #0f172a;
+  --syz-muted: #475569;
+  --syz-cyan: #0e7490;
+  --syz-cyan-ink: #083344;
+  --syz-amber: #b45309;
+  --syz-amber-ink: #451a03;
+  --syz-magenta: #be185d;
+  --syz-magenta-ink: #500724;
+  --syz-emerald: #047857;
+  --syz-emerald-ink: #022c22;
+}
+
+/* Cosmic dark theme matching Syz visual identity (WCAG AA contrast pairs) */
+.dark {
+  color-scheme: dark;
+  --syz-bg-rgb: 7 11 20;
+  --syz-surface-rgb: 15 23 42;
+  --syz-surface-2-rgb: 22 32 56;
+  --syz-border-rgb: 30 41 59;
+  --syz-text-rgb: 241 245 249;
+  --syz-muted-rgb: 148 163 184;
+  --syz-cyan-rgb: 34 211 238;
+  --syz-cyan-ink-rgb: 224 242 254;
+  --syz-amber-rgb: 251 191 36;
+  --syz-amber-ink-rgb: 254 243 199;
+  --syz-magenta-rgb: 244 114 182;
+  --syz-magenta-ink-rgb: 252 231 243;
+  --syz-emerald-rgb: 52 211 153;
+  --syz-emerald-ink-rgb: 209 250 229;
+
+  --syz-bg: #070b14;
+  --syz-surface: #0f172a;
+  --syz-surface-2: #162038;
+  --syz-border: #1e293b;
+  --syz-text: #f1f5f9;
+  --syz-muted: #94a3b8;
+  --syz-cyan: #22d3ee;
+  --syz-cyan-ink: #e0f2fe;
+  --syz-amber: #fbbf24;
+  --syz-amber-ink: #fef3c7;
+  --syz-magenta: #f472b6;
+  --syz-magenta-ink: #fce7f3;
+  --syz-emerald: #34d399;
+  --syz-emerald-ink: #d1fae5;
+}
+
+.dark body.syz-cosmos {
+  background-image:
+    radial-gradient(1px 1px at 14% 22%, rgba(224, 242, 254, 0.35), transparent),
+    radial-gradient(1px 1px at 68% 12%, rgba(254, 243, 199, 0.25), transparent),
+    radial-gradient(1px 1px at 84% 64%, rgba(252, 231, 243, 0.25), transparent),
+    radial-gradient(1px 1px at 31% 78%, rgba(224, 242, 254, 0.22), transparent),
+    radial-gradient(60% 45% at 50% 0%, rgba(34, 211, 238, 0.08), transparent 70%);
+  background-attachment: fixed;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .dark body.syz-cosmos {
+    background-image: none;
+  }
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+:focus-visible {
+  outline: 2px solid var(--syz-cyan);
+  outline-offset: 2px;
+}
+
+/* Keep browser autofill readable in both daylight and cosmic dark themes */
+input:-webkit-autofill,
+input:-webkit-autofill:hover,
+input:-webkit-autofill:focus,
+textarea:-webkit-autofill,
+select:-webkit-autofill {
+  -webkit-text-fill-color: var(--syz-text);
+  -webkit-box-shadow: 0 0 0 1000px var(--syz-bg) inset;
+  box-shadow: 0 0 0 1000px var(--syz-bg) inset;
+  caret-color: var(--syz-text);
+  transition: background-color 5000s ease-in-out 0s;
+}
+
+.dark select option {
+  background-color: var(--syz-surface);
+  color: var(--syz-text);
+}
+
+/* React Flow controls & minimap theme alignment (higher specificity beats lazy style.css) */
+.syz-flow .react-flow__controls {
+  border: 1px solid var(--syz-border);
+  border-radius: 0.5rem;
+  overflow: hidden;
+  box-shadow: none;
+}
+
+.syz-flow .react-flow__controls-button {
+  background-color: var(--syz-surface);
+  border-bottom-color: var(--syz-border);
+  color: var(--syz-text);
+  fill: var(--syz-text);
+}
+
+.syz-flow .react-flow__controls-button:hover {
+  background-color: var(--syz-surface-2);
+}
+
+.syz-flow .react-flow__controls-button svg {
+  fill: currentColor;
+}

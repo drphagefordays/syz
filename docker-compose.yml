@@ -1,0 +1,70 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-syz}
+      POSTGRES_USER: ${POSTGRES_USER:-syz_admin}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change_me_admin_password}
+    ports:
+      - "127.0.0.1:${SYZ_PG_HOST_PORT:-5433}:5432"
+    volumes:
+      - syz_pgdata:/var/lib/postgresql/data
+      - ./server/scripts/init-roles.sql:/docker-entrypoint-initdb.d/00-init-roles.sql:ro
+    command:
+      - postgres
+      - -c
+      - shared_buffers=128MB
+      - -c
+      - max_connections=50
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-syz_admin} -d ${POSTGRES_DB:-syz}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  app:
+    profiles: ["full"]
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      SYZ_BIND_ADDR: 0.0.0.0:8080
+      DATABASE_URL: postgres://syz_app:${SYZ_APP_DB_PASSWORD:-change_me_app_password}@postgres:5432/${POSTGRES_DB:-syz}
+      SYZ_MIGRATION_DATABASE_URL: postgres://${POSTGRES_USER:-syz_admin}:${POSTGRES_PASSWORD:-change_me_admin_password}@postgres:5432/${POSTGRES_DB:-syz}
+      SYZ_RP_ID: ${SYZ_RP_ID:-localhost}
+      SYZ_RP_ORIGIN: ${SYZ_RP_ORIGIN:-http://localhost:8080}
+      SYZ_RP_NAME: ${SYZ_RP_NAME:-Syz}
+      SYZ_COOKIE_SECURE: ${SYZ_COOKIE_SECURE:-false}
+      RUST_LOG: ${RUST_LOG:-syz_server=info,tower_http=info}
+    ports:
+      - "127.0.0.1:8080:8080"
+
+  # Run Rust checks & Postgres RLS integration tests with zero local Rust/MSVC install:
+  #   docker compose --profile test run --rm rust-test
+  rust-test:
+    profiles: ["test"]
+    image: rust:1-bookworm
+    working_dir: /app/server
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgres://syz_app:${SYZ_APP_DB_PASSWORD:-change_me_app_password}@postgres:5432/${POSTGRES_DB:-syz}
+      SYZ_MIGRATION_DATABASE_URL: postgres://${POSTGRES_USER:-syz_admin}:${POSTGRES_PASSWORD:-change_me_admin_password}@postgres:5432/${POSTGRES_DB:-syz}
+      CARGO_TARGET_DIR: /cargo-target
+    volumes:
+      - ./server:/app/server
+      - ./web/dist:/app/web/dist:ro
+      - syz_cargo_registry:/usr/local/cargo/registry
+      - syz_cargo_target:/cargo-target
+    command: ["cargo", "test"]
+
+volumes:
+  syz_pgdata:
+  syz_cargo_registry:
+  syz_cargo_target:

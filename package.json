@@ -1,0 +1,24 @@
+{
+  "name": "syz",
+  "version": "0.1.0",
+  "private": true,
+  "license": "AGPL-3.0-or-later",
+  "packageManager": "pnpm@9.15.4",
+  "engines": {
+    "node": ">=20.18.0"
+  },
+  "scripts": {
+    "dev:web": "pnpm --filter @syz/web dev",
+    "build:web": "pnpm --filter @syz/web build",
+    "build": "pnpm -r build",
+    "typecheck": "pnpm -r typecheck",
+    "lint": "pnpm --filter @syz/web lint",
+    "test:crypto": "pnpm --filter @syz/crypto test",
+    "test:web": "pnpm --filter @syz/web test",
+    "test:unit": "pnpm --filter @syz/crypto test; pnpm --filter @syz/web test",
+    "db:up": "docker compose up -d postgres",
+    "db:down": "docker compose down",
+    "test:rust": "docker compose --profile test run --rm rust-test",
+    "app:up": "docker compose --profile full up --build -d"
+  }
+}
