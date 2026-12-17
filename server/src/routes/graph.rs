@@ -255,11 +255,17 @@ pub async fn get_space_graph(
         i32,
     )> = sqlx::query_as(
         r#"
-        SELECT id, scope_goal_id, is_shared, payload_scope, payload_scope_id,
-               kind, status, custodian_membership_id, produced_by_goal_id,
-               key_epoch, payload_ct, version
-        FROM resources
-        WHERE space_id = $1
+        SELECT r.id,
+               -- H3: redact goal ids the caller cannot see (goals RLS applies).
+               CASE WHEN EXISTS (SELECT 1 FROM goals g WHERE g.id = r.scope_goal_id)
+                    THEN r.scope_goal_id END,
+               r.is_shared, r.payload_scope, r.payload_scope_id,
+               r.kind, r.status, r.custodian_membership_id,
+               CASE WHEN EXISTS (SELECT 1 FROM goals g WHERE g.id = r.produced_by_goal_id)
+                    THEN r.produced_by_goal_id END,
+               r.key_epoch, r.payload_ct, r.version
+        FROM resources r
+        WHERE r.space_id = $1
         "#,
     )
     .bind(space_id)

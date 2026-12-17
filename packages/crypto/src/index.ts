@@ -14,6 +14,11 @@ export {
 export {
   compareBytes,
   concatBytes,
+  constantTimeEqual,
+  decodeFields,
+  encodeFields,
+  wipeBytes,
+  type FrameField,
   fromBase64,
   fromBase64Url,
   randomBytes,
@@ -24,9 +29,17 @@ export {
   utf8Encode,
 } from "./encoding.ts";
 
-export { PADDING_BUCKET_BYTES, padPayload, unpadPayload } from "./padding.ts";
+export { MAX_PLAINTEXT_BYTES, PADDING_BUCKET_BYTES, padPayload, unpadPayload } from "./padding.ts";
 
 export {
+  MIN_PASSPHRASE_CHARS,
+  PBKDF2_ITERATIONS,
+  assertIdentityConsistent,
+  assertPassphraseStrength,
+  describeIdentityBackup,
+  normalizePassphrase,
+  type ExportIdentityBackupOptions,
+  type ImportIdentityBackupOptions,
   deriveKekFromHkdf,
   deriveKekFromPassphrase,
   deriveKekFromPrf,
@@ -43,7 +56,7 @@ export {
   type BackupContext,
 } from "./keys.ts";
 
-export { buildAad, decryptPayload, encryptPayload } from "./payload.ts";
+export { buildAad, buildAadV2, decryptPayload, encryptPayload } from "./payload.ts";
 
 export {
   unwrapScopeKeyEnvelope,

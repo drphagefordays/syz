@@ -178,11 +178,14 @@ export function TrashDrawer({
     if (!items) return;
     let cancelled = false;
     (async () => {
-      const rings: ScopeKeyring[] = [keyring, ...Array.from(circleKeyrings.values())];
       const next: Record<string, string> = {};
       await Promise.all(
         items.map(async (item) => {
           const ct = fromBase64(item.payload_ct_b64);
+          // The server reports which key scope the ciphertext uses; never try other keys.
+          const scoped: ScopeKeyring | undefined =
+            item.payload_scope === "space" ? keyring : circleKeyrings.get(item.payload_scope_id);
+          const rings: ScopeKeyring[] = scoped ? [scoped] : [];
           let found = false;
           for (const ring of rings) {
             if (!ring.hasEpoch(item.key_epoch)) continue;

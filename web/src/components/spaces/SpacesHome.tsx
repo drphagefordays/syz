@@ -25,7 +25,7 @@ import {
 import { useEffect, useMemo, useState, type FormEvent } from "react";
 import { api } from "../../api/client.ts";
 import type { DecryptedSpacePayload, SpaceSummaryDto } from "../../api/types.ts";
-import { useVault } from "../../crypto/session.tsx";
+import { PENDING_INVITE_KEY, parseInviteInput, useVault } from "../../crypto/session.tsx";
 import { copyToClipboard } from "../../lib/clipboard.ts";
 import { SYZ_GLOSSARY } from "../../lib/glossary.ts";
 import type { SyzTheme } from "../../lib/theme.ts";
@@ -50,6 +50,7 @@ export function SpacesHome({
     readCachedSpacesList,
     lockVault,
     signOut,
+    pinInviterFingerprint,
   } = useVault();
   const qc = useQueryClient();
 
@@ -142,7 +143,9 @@ export function SpacesHome({
               return;
             }
             try {
-              const { keyring } = await loadSpaceKeyring(s.space_id);
+              const { keyring } = await loadSpaceKeyring(s.space_id, false, {
+                membershipId: s.membership_id,
+              });
               if (!keyring.hasEpoch(s.key_epoch)) {
                 nextNames[s.space_id] = { name: "(Missing epoch key)", description: "" };
                 return;
@@ -184,12 +187,26 @@ export function SpacesHome({
       const payloadCt = await encryptPayload(
         volatileSpaceKey,
         { name: spaceName.trim(), description: spaceDesc.trim() },
-        { spaceId, entityType: "space", entityId: spaceId, keyEpoch: 1 }
+        {
+          spaceId,
+          scopeType: "space",
+          scopeId: spaceId,
+          entityType: "space",
+          entityId: spaceId,
+          keyEpoch: 1,
+        }
       );
       const aliasCt = await encryptPayload(
         volatileSpaceKey,
         { display_alias: alias.trim() || "Steward" },
-        { spaceId, entityType: "membership_alias", entityId: membershipId, keyEpoch: 1 }
+        {
+          spaceId,
+          scopeType: "space",
+          scopeId: spaceId,
+          entityType: "membership_alias",
+          entityId: membershipId,
+          keyEpoch: 1,
+        }
       );
       const founderEnv = await wrapScopeKeyEnvelope({
         scopeKey: volatileSpaceKey,
@@ -238,12 +255,19 @@ export function SpacesHome({
     setError(null);
     setBusy(true);
     try {
-      const trimmed = inviteInput.trim();
-      const match = trimmed.match(/\/join\/([^/?#]+)/);
-      const token = match?.[1] ?? trimmed;
-      await api.invites.claim(token);
+      const parsed = parseInviteInput(inviteInput);
+      const token = parsed?.token ?? inviteInput.trim().replace(/^#/, "");
+      const claimed = await api.invites.claim(token);
+      if (parsed?.inviterFingerprint) {
+        await pinInviterFingerprint(claimed.space_id, parsed.inviterFingerprint);
+      }
       setInviteInput("");
-      if (window.location.pathname.startsWith("/join/")) {
+      try {
+        window.sessionStorage.removeItem(PENDING_INVITE_KEY);
+      } catch {
+        // Storage unavailable
+      }
+      if (window.location.pathname.startsWith("/join")) {
         window.history.replaceState(null, "", "/");
       }
       await qc.invalidateQueries({ queryKey: ["spaces"] });

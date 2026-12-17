@@ -8,16 +8,20 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
-    db::{begin_space_tx, ensure_current_epoch, record_activity, AppState},
-    domain::graph::{lock_space_graph, recompute_space_readiness},
+    db::{begin_space_tx, begin_space_write_tx, ensure_writable_epoch, record_activity, AppState},
+    domain::{
+        graph::{lock_space_graph, recompute_space_readiness},
+        validate::{
+            check_envelope_shape, circle_current_epoch, ensure_active_memberships,
+            ensure_circles_visible, ensure_no_duplicate_envelopes, ensure_unique_ids,
+            insert_envelopes, insert_envelopes_skip_existing,
+        },
+    },
     error::{ApiError, ApiResult},
     middleware::auth::AuthSession,
-    models::{
-        decode_b64, encode_b64, CircleKind, KeyEnvelopeInput, ScopeType, VisibilityTier,
-        CIPHER_SUITE_V1,
-    },
+    models::{decode_b64, encode_b64, CircleKind, KeyEnvelopeInput, ScopeType, VisibilityTier},
     rbac::{require_permission, Permission},
-    routes::goals::{expected_scope_epoch, fetch_goal_dto},
+    routes::goals::{ensure_writable_scope, fetch_goal_dto},
 };
 
 #[derive(Debug, Serialize)]
@@ -35,6 +39,8 @@ pub struct CircleDto {
     pub is_member: bool,
     pub is_steward: bool,
     pub created_at: DateTime<Utc>,
+    /// M-6: set when someone who held this circle's key lost access; cleared by rotation.
+    pub rotation_required_since: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -85,6 +91,11 @@ pub struct ChangeGoalVisibilityRequest {
     pub methods: Vec<ReencryptedEntityInput>,
     #[serde(default)]
     pub local_resources: Vec<ReencryptedEntityInput>,
+    /// M14: encrypted contribution notes on this goal's methods (contribution ids).
+    #[serde(default)]
+    pub contribution_notes: Vec<ReencryptedEntityInput>,
+    /// M14: optimistic concurrency on the goal (recommended; optional for old clients).
+    pub expected_version: Option<i32>,
 }
 
 pub async fn list_circles(
@@ -108,6 +119,7 @@ pub async fn list_circles(
         bool,
         bool,
         DateTime<Utc>,
+        Option<DateTime<Utc>>,
     )> = sqlx::query_as(
         r#"
         SELECT c.id, c.parent_circle_id, c.kind, c.is_restricted, c.current_key_epoch,
@@ -115,7 +127,7 @@ pub async fn list_circles(
                (SELECT COUNT(*) FROM circle_memberships cm WHERE cm.circle_id = c.id),
                EXISTS (SELECT 1 FROM circle_memberships cm WHERE cm.circle_id = c.id AND cm.membership_id = $2),
                EXISTS (SELECT 1 FROM circle_memberships cm WHERE cm.circle_id = c.id AND cm.membership_id = $2 AND cm.is_steward = true),
-               c.created_at
+               c.created_at, c.rotation_required_since
         FROM circles c
         WHERE c.space_id = $1
         ORDER BY c.kind ASC, c.created_at ASC
@@ -143,6 +155,7 @@ pub async fn list_circles(
                     is_member,
                     is_steward,
                     created_at,
+                    rotation_required_since,
                 )| CircleDto {
                     id,
                     space_id,
@@ -157,6 +170,7 @@ pub async fn list_circles(
                     is_member,
                     is_steward,
                     created_at,
+                    rotation_required_since,
                 },
             )
             .collect(),
@@ -169,7 +183,7 @@ pub async fn create_circle(
     Path(space_id): Path<Uuid>,
     Json(req): Json<CreateCircleRequest>,
 ) -> ApiResult<(StatusCode, Json<CircleDto>)> {
-    let (mut tx, me) = begin_space_tx(&state.pool, session.user_id, space_id).await?;
+    let (mut tx, me) = begin_space_write_tx(&state.pool, session.user_id, space_id).await?;
     require_permission(me.role, Permission::ApproveMembers)?;
 
     let payload_scope = if req.is_restricted {
@@ -180,20 +194,56 @@ pub async fn create_circle(
         }
         ScopeType::Circle
     } else {
-        ensure_current_epoch(me.current_space_epoch, req.key_epoch)?;
+        ensure_writable_epoch(
+            &mut tx,
+            space_id,
+            ScopeType::Space,
+            space_id,
+            me.current_space_epoch,
+            req.key_epoch,
+            1,
+        )
+        .await?;
         ScopeType::Space
     };
 
-    let has_founder_env = req.envelopes.iter().any(|e| {
-        e.scope_type == ScopeType::Circle
-            && e.scope_id == req.circle_id
-            && e.key_epoch == 1
-            && e.recipient_membership_id == me.id
-    });
-    if !has_founder_env {
-        return Err(ApiError::BadRequest(
-            "Creating a circle requires a signed circle epoch-1 envelope for yourself".to_string(),
-        ));
+    // C2/H13: parent circle and initial members must belong to this space, and the
+    // envelope set must be exactly one epoch-1 envelope per member (founder included).
+    if let Some(parent) = req.parent_circle_id {
+        ensure_circles_visible(&mut tx, space_id, &[parent]).await?;
+    }
+    let mut members: Vec<Uuid> = vec![me.id];
+    members.extend(
+        req.initial_member_ids
+            .iter()
+            .copied()
+            .filter(|m| *m != me.id),
+    );
+    ensure_active_memberships(&mut tx, space_id, &members).await?;
+
+    let mut checked = Vec::with_capacity(req.envelopes.len());
+    for env in &req.envelopes {
+        let c = check_envelope_shape(env)?;
+        if c.scope_type != ScopeType::Circle || c.scope_id != req.circle_id || c.key_epoch != 1 {
+            return Err(ApiError::BadRequest(
+                "Invalid circle envelope metadata".to_string(),
+            ));
+        }
+        if !members.contains(&c.recipient_membership_id) {
+            return Err(ApiError::BadRequest(
+                "Circle envelope recipient is not a member of the new circle".to_string(),
+            ));
+        }
+        checked.push(c);
+    }
+    ensure_no_duplicate_envelopes(&checked)?;
+    for m in &members {
+        if !checked.iter().any(|c| c.recipient_membership_id == *m) {
+            return Err(ApiError::BadRequest(
+                "Creating a circle requires a signed epoch-1 envelope for every initial member, including yourself"
+                    .to_string(),
+            ));
+        }
     }
 
     let payload_ct = decode_b64(&req.payload_ct_b64, "payload_ct_b64")?;
@@ -217,77 +267,32 @@ pub async fn create_circle(
     .execute(&mut *tx)
     .await?;
 
-    // Founder joins as circle steward.
-    sqlx::query(
-        "INSERT INTO circle_memberships (space_id, circle_id, membership_id, is_steward) VALUES ($1, $2, $3, true)",
-    )
-    .bind(space_id)
-    .bind(req.circle_id)
-    .bind(me.id)
-    .execute(&mut *tx)
-    .await?;
-
-    let mut member_count = 1i64;
-    for mid in &req.initial_member_ids {
-        if *mid == me.id {
-            continue;
-        }
-        let inserted = sqlx::query(
-            "INSERT INTO circle_memberships (space_id, circle_id, membership_id, is_steward) VALUES ($1, $2, $3, false) ON CONFLICT DO NOTHING",
+    for mid in &members {
+        sqlx::query(
+            "INSERT INTO circle_memberships (space_id, circle_id, membership_id, is_steward) VALUES ($1, $2, $3, $4)",
         )
         .bind(space_id)
         .bind(req.circle_id)
         .bind(mid)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
-        member_count += inserted as i64;
-    }
-
-    for env in &req.envelopes {
-        if env.scope_type != ScopeType::Circle
-            || env.scope_id != req.circle_id
-            || env.key_epoch != 1
-            || env.cipher_suite != CIPHER_SUITE_V1
-        {
-            return Err(ApiError::BadRequest(
-                "Invalid circle envelope metadata".to_string(),
-            ));
-        }
-        let wrapped = decode_b64(&env.wrapped_key_b64, "wrapped_key_b64")?;
-        let sig = decode_b64(&env.signature_b64, "signature_b64")?;
-        // Plain INSERT avoids PG's FOR SELECT RLS check on ON CONFLICT arbiters for other users.
-        sqlx::query(
-            r#"
-            INSERT INTO key_envelopes (
-              space_id, scope_type, scope_id, key_epoch, cipher_suite,
-              recipient_membership_id, wrapped_key, wrapped_by_membership_id, signature
-            ) VALUES ($1, 'circle', $2, 1, $3, $4, $5, $6, $7)
-            "#,
-        )
-        .bind(space_id)
-        .bind(req.circle_id)
-        .bind(&env.cipher_suite)
-        .bind(env.recipient_membership_id)
-        .bind(&wrapped)
-        .bind(me.id)
-        .bind(&sig)
+        .bind(*mid == me.id)
         .execute(&mut *tx)
         .await?;
     }
+    let member_count = members.len() as i64;
 
-    if !req.is_restricted {
-        record_activity(
-            &mut tx,
-            space_id,
-            me.id,
-            "circle.created",
-            "circle",
-            req.circle_id,
-            serde_json::json!({ "kind": req.kind }),
-        )
-        .await?;
-    }
+    insert_envelopes(&mut tx, space_id, me.id, &checked).await?;
+
+    // Scope (space-wide vs. restricted to this circle) is derived in Postgres.
+    record_activity(
+        &mut tx,
+        space_id,
+        me.id,
+        "circle.created",
+        "circle",
+        req.circle_id,
+        serde_json::json!({ "kind": req.kind }),
+    )
+    .await?;
 
     let created_at: DateTime<Utc> =
         sqlx::query_scalar("SELECT created_at FROM circles WHERE id = $1")
@@ -312,6 +317,7 @@ pub async fn create_circle(
             is_member: true,
             is_steward: true,
             created_at,
+            rotation_required_since: None,
         }),
     ))
 }
@@ -361,26 +367,29 @@ pub async fn add_circle_member(
     Path((space_id, circle_id)): Path<(Uuid, Uuid)>,
     Json(req): Json<AddCircleMemberRequest>,
 ) -> ApiResult<StatusCode> {
-    let (mut tx, me) = begin_space_tx(&state.pool, session.user_id, space_id).await?;
+    let (mut tx, me) = begin_space_write_tx(&state.pool, session.user_id, space_id).await?;
     require_permission(me.role, Permission::ApproveMembers)?;
 
-    let exists: Option<i32> =
-        sqlx::query_scalar("SELECT current_key_epoch FROM circles WHERE id = $1 AND space_id = $2")
-            .bind(circle_id)
-            .bind(space_id)
-            .fetch_optional(&mut *tx)
-            .await?;
-    let Some(cur_ep) = exists else {
-        return Err(ApiError::NotFound("Circle not found".to_string()));
-    };
+    lock_space_graph(&mut tx, space_id).await?;
+    let cur_ep = circle_current_epoch(&mut tx, space_id, circle_id).await?;
+    ensure_active_memberships(&mut tx, space_id, &[req.membership_id]).await?;
 
-    let has_cur = req.envelopes.iter().any(|e| {
-        e.scope_type == ScopeType::Circle
-            && e.scope_id == circle_id
-            && e.key_epoch == cur_ep
-            && e.recipient_membership_id == req.membership_id
-    });
-    if !has_cur {
+    let mut checked = Vec::with_capacity(req.envelopes.len());
+    for env in &req.envelopes {
+        let c = check_envelope_shape(env)?;
+        if c.scope_type != ScopeType::Circle
+            || c.scope_id != circle_id
+            || c.key_epoch > cur_ep
+            || c.recipient_membership_id != req.membership_id
+        {
+            return Err(ApiError::BadRequest(
+                "Envelope must be for this circle, this member and an existing epoch".to_string(),
+            ));
+        }
+        checked.push(c);
+    }
+    ensure_no_duplicate_envelopes(&checked)?;
+    if !checked.iter().any(|c| c.key_epoch == cur_ep) {
         return Err(ApiError::key_epoch_stale(cur_ep, 0));
     }
 
@@ -398,44 +407,7 @@ pub async fn add_circle_member(
     .execute(&mut *tx)
     .await?;
 
-    for env in &req.envelopes {
-        let wrapped = decode_b64(&env.wrapped_key_b64, "wrapped_key_b64")?;
-        let sig = decode_b64(&env.signature_b64, "signature_b64")?;
-        sqlx::query("SAVEPOINT syz_ke_ins")
-            .execute(&mut *tx)
-            .await?;
-        let ins_res = sqlx::query(
-            r#"
-            INSERT INTO key_envelopes (
-              space_id, scope_type, scope_id, key_epoch, cipher_suite,
-              recipient_membership_id, wrapped_key, wrapped_by_membership_id, signature
-            ) VALUES ($1, 'circle', $2, $3, $4, $5, $6, $7, $8)
-            "#,
-        )
-        .bind(space_id)
-        .bind(circle_id)
-        .bind(env.key_epoch)
-        .bind(&env.cipher_suite)
-        .bind(req.membership_id)
-        .bind(&wrapped)
-        .bind(me.id)
-        .bind(&sig)
-        .execute(&mut *tx)
-        .await;
-        match ins_res {
-            Ok(_) => {
-                sqlx::query("RELEASE SAVEPOINT syz_ke_ins")
-                    .execute(&mut *tx)
-                    .await?;
-            }
-            Err(sqlx::Error::Database(db_err)) if db_err.code().as_deref() == Some("23505") => {
-                sqlx::query("ROLLBACK TO SAVEPOINT syz_ke_ins")
-                    .execute(&mut *tx)
-                    .await?;
-            }
-            Err(e) => return Err(e.into()),
-        }
-    }
+    insert_envelopes_skip_existing(&mut tx, space_id, me.id, &checked).await?;
 
     tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
@@ -446,25 +418,27 @@ pub async fn remove_circle_member(
     session: AuthSession,
     Path((space_id, circle_id, membership_id)): Path<(Uuid, Uuid, Uuid)>,
 ) -> ApiResult<StatusCode> {
-    let (mut tx, me) = begin_space_tx(&state.pool, session.user_id, space_id).await?;
+    let (mut tx, me) = begin_space_write_tx(&state.pool, session.user_id, space_id).await?;
     require_permission(me.role, Permission::RemoveMembers)?;
 
-    sqlx::query(
-        "DELETE FROM circle_memberships WHERE space_id = $1 AND circle_id = $2 AND membership_id = $3",
+    lock_space_graph(&mut tx, space_id).await?;
+    // C3: SECURITY DEFINER removal (RLS SELECT policies hid other members' envelopes,
+    // turning the previous DELETE into a silent no-op). Checks steward + circle access.
+    sqlx::query("SELECT syz_remove_member_access($1, $2, $3)")
+        .bind(space_id)
+        .bind(membership_id)
+        .bind(circle_id)
+        .execute(&mut *tx)
+        .await?;
+    record_activity(
+        &mut tx,
+        space_id,
+        me.id,
+        "circle.member_removed",
+        "circle",
+        circle_id,
+        serde_json::json!({}),
     )
-    .bind(space_id)
-    .bind(circle_id)
-    .bind(membership_id)
-    .execute(&mut *tx)
-    .await?;
-
-    sqlx::query(
-        "DELETE FROM key_envelopes WHERE space_id = $1 AND scope_type = 'circle' AND scope_id = $2 AND recipient_membership_id = $3",
-    )
-    .bind(space_id)
-    .bind(circle_id)
-    .bind(membership_id)
-    .execute(&mut *tx)
     .await?;
 
     tx.commit().await?;
@@ -478,19 +452,23 @@ pub async fn change_goal_visibility(
     Path((space_id, goal_id)): Path<(Uuid, Uuid)>,
     Json(req): Json<ChangeGoalVisibilityRequest>,
 ) -> ApiResult<StatusCode> {
-    let (mut tx, me) = begin_space_tx(&state.pool, session.user_id, space_id).await?;
+    let (mut tx, me) = begin_space_write_tx(&state.pool, session.user_id, space_id).await?;
     require_permission(me.role, Permission::EditGraph)?;
 
     let _ = fetch_goal_dto(&mut tx, space_id, goal_id).await?;
-    let expected_ep = expected_scope_epoch(
+    if let (VisibilityTier::Space, Some(cid)) = (req.visibility, req.circle_id) {
+        ensure_circles_visible(&mut tx, space_id, &[cid]).await?;
+    }
+    ensure_writable_scope(
         &mut tx,
         space_id,
         me.current_space_epoch,
         req.visibility,
         req.circle_id,
+        req.key_epoch,
+        1 + req.methods.len() as i64 + req.local_resources.len() as i64,
     )
     .await?;
-    ensure_current_epoch(expected_ep, req.key_epoch)?;
 
     let (p_scope, p_scope_id) = if req.visibility == VisibilityTier::Space {
         (ScopeType::Space, space_id)
@@ -500,6 +478,64 @@ pub async fn change_goal_visibility(
 
     let goal_ct = decode_b64(&req.goal_payload_ct_b64, "goal_payload_ct_b64")?;
     lock_space_graph(&mut tx, space_id).await?;
+
+    if let Some(v) = req.expected_version {
+        let current: i32 =
+            sqlx::query_scalar("SELECT version FROM goals WHERE id = $1 AND space_id = $2")
+                .bind(goal_id)
+                .bind(space_id)
+                .fetch_one(&mut *tx)
+                .await?;
+        if current != v {
+            return Err(ApiError::version_conflict());
+        }
+    }
+
+    // M14: every method and local resource — trashed ones included — and every
+    // contribution note must be re-encrypted under the new scope; anything left
+    // behind would stay readable with the old key (or become unreadable).
+    sqlx::query("SELECT set_config('app.include_deleted', 'true', true)")
+        .execute(&mut *tx)
+        .await?;
+    let all_methods: Vec<Uuid> =
+        sqlx::query_scalar("SELECT id FROM methods WHERE goal_id = $1 AND space_id = $2")
+            .bind(goal_id)
+            .bind(space_id)
+            .fetch_all(&mut *tx)
+            .await?;
+    let all_resources: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM resources WHERE scope_goal_id = $1 AND space_id = $2 AND is_shared = false",
+    )
+    .bind(goal_id)
+    .bind(space_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    let noted_contributions: Vec<Uuid> = sqlx::query_scalar(
+        r#"
+        SELECT c.id FROM contributions c JOIN methods m ON m.id = c.method_id
+        WHERE m.goal_id = $1 AND c.space_id = $2 AND c.note_ct IS NOT NULL
+        "#,
+    )
+    .bind(goal_id)
+    .bind(space_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    let sent_methods: Vec<Uuid> = req.methods.iter().map(|m| m.id).collect();
+    let sent_resources: Vec<Uuid> = req.local_resources.iter().map(|r| r.id).collect();
+    let sent_notes: Vec<Uuid> = req.contribution_notes.iter().map(|n| n.id).collect();
+    ensure_unique_ids(&sent_methods, "methods")?;
+    ensure_unique_ids(&sent_resources, "local_resources")?;
+    ensure_unique_ids(&sent_notes, "contribution_notes")?;
+    let same = |a: &[Uuid], b: &[Uuid]| a.len() == b.len() && a.iter().all(|x| b.contains(x));
+    if !same(&all_methods, &sent_methods)
+        || !same(&all_resources, &sent_resources)
+        || !same(&noted_contributions, &sent_notes)
+    {
+        return Err(ApiError::conflict(
+            "REENCRYPT_INCOMPLETE",
+            "Re-encrypt every method, local resource (including trashed ones) and note of this goal (reload and retry)",
+        ));
+    }
 
     sqlx::query(
         r#"
@@ -518,9 +554,12 @@ pub async fn change_goal_visibility(
     .execute(&mut *tx)
     .await?;
 
+    // Every row must actually be rewritten (RLS could otherwise skip one silently,
+    // e.g. when the caller cannot see the new scope).
+    let mut updated: u64 = 0;
     for m in &req.methods {
         let ct = decode_b64(&m.payload_ct_b64, "methods[].payload_ct_b64")?;
-        sqlx::query(
+        updated += sqlx::query(
             "UPDATE methods SET key_epoch = $1, payload_ct = $2, version = version + 1, updated_at = now() WHERE id = $3 AND goal_id = $4 AND space_id = $5",
         )
         .bind(req.key_epoch)
@@ -529,12 +568,13 @@ pub async fn change_goal_visibility(
         .bind(goal_id)
         .bind(space_id)
         .execute(&mut *tx)
-        .await?;
+        .await?
+        .rows_affected();
     }
 
     for r in &req.local_resources {
         let ct = decode_b64(&r.payload_ct_b64, "local_resources[].payload_ct_b64")?;
-        sqlx::query(
+        updated += sqlx::query(
             "UPDATE resources SET payload_scope = $1, payload_scope_id = $2, key_epoch = $3, payload_ct = $4, version = version + 1, updated_at = now() WHERE id = $5 AND scope_goal_id = $6 AND is_shared = false AND space_id = $7",
         )
         .bind(p_scope)
@@ -545,8 +585,45 @@ pub async fn change_goal_visibility(
         .bind(goal_id)
         .bind(space_id)
         .execute(&mut *tx)
-        .await?;
+        .await?
+        .rows_affected();
     }
+
+    for n in &req.contribution_notes {
+        let ct = decode_b64(&n.payload_ct_b64, "contribution_notes[].payload_ct_b64")?;
+        updated += sqlx::query(
+            r#"
+            UPDATE contributions c SET key_epoch = $1, note_ct = $2, updated_at = now()
+            FROM methods m
+            WHERE c.id = $3 AND c.space_id = $4 AND m.id = c.method_id AND m.goal_id = $5
+            "#,
+        )
+        .bind(req.key_epoch)
+        .bind(&ct)
+        .bind(n.id)
+        .bind(space_id)
+        .bind(goal_id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    }
+    let expected =
+        (req.methods.len() + req.local_resources.len() + req.contribution_notes.len()) as u64;
+    if updated != expected {
+        return Err(ApiError::conflict(
+            "REENCRYPT_INCOMPLETE",
+            "Some items could not be re-encrypted under the new scope",
+        ));
+    }
+    sqlx::query("SELECT set_config('app.include_deleted', 'false', true)")
+        .execute(&mut *tx)
+        .await?;
+
+    sqlx::query("SELECT syz_after_goal_scope_change($1, $2)")
+        .bind(space_id)
+        .bind(goal_id)
+        .execute(&mut *tx)
+        .await?;
 
     recompute_space_readiness(&mut tx, space_id).await?;
     tx.commit().await?;
@@ -559,26 +636,16 @@ pub async fn perform_shred_circle(
     circle_id: Uuid,
 ) -> ApiResult<()> {
     lock_space_graph(tx, space_id).await?;
-    sqlx::query(
-        "DELETE FROM key_envelopes WHERE space_id = $1 AND scope_type = 'circle' AND scope_id = $2",
-    )
-    .bind(space_id)
-    .bind(circle_id)
-    .execute(&mut **tx)
-    .await?;
-    // Delete goals strictly restricted to this circle so they don't become orphaned.
-    sqlx::query(
-        "DELETE FROM goals WHERE space_id = $1 AND circle_id = $2 AND visibility <> 'space'",
-    )
-    .bind(space_id)
-    .bind(circle_id)
-    .execute(&mut **tx)
-    .await?;
-    sqlx::query("DELETE FROM circles WHERE space_id = $1 AND id = $2")
+    // H7: dependents (local resources, objections, activity) are removed first inside
+    // a SECURITY DEFINER function so the CHECK constraints on goals/resources hold.
+    let shredded: bool = sqlx::query_scalar("SELECT syz_shred_circle($1, $2)")
         .bind(space_id)
         .bind(circle_id)
-        .execute(&mut **tx)
+        .fetch_one(&mut **tx)
         .await?;
+    if !shredded {
+        return Err(ApiError::NotFound("Circle not found".to_string()));
+    }
     recompute_space_readiness(tx, space_id).await?;
     Ok(())
 }

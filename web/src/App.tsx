@@ -5,8 +5,14 @@ import { AuthScreen } from "./components/auth/AuthScreen.tsx";
 import { SpacesHome } from "./components/spaces/SpacesHome.tsx";
 import { SpaceShell } from "./components/spaces/SpaceShell.tsx";
 import { ErrorBoundary } from "./components/ui/ErrorBoundary.tsx";
+import { PwaUpdateBanner } from "./components/ui/PwaUpdateBanner.tsx";
 import { SyzLogo } from "./components/ui/SyzLogo.tsx";
-import { VaultProvider, useVault } from "./crypto/session.tsx";
+import {
+  PENDING_INVITE_KEY,
+  VaultProvider,
+  parseInviteInput,
+  useVault,
+} from "./crypto/session.tsx";
 import { applyTheme, readInitialTheme, type SyzTheme } from "./lib/theme.ts";
 
 const queryClient = new QueryClient({
@@ -18,19 +24,40 @@ const queryClient = new QueryClient({
   },
 });
 
-function parseRoute(pathname: string): {
-  activeSpaceId: string | null;
-  inviteToken: string | null;
-} {
+function parseRoute(pathname: string): { activeSpaceId: string | null } {
   const spaceMatch = pathname.match(/^\/spaces\/([0-9a-f-]{36})/i);
-  if (spaceMatch?.[1]) return { activeSpaceId: spaceMatch[1], inviteToken: null };
-  const inviteMatch = pathname.match(/^\/join\/([^/?#]+)/);
-  if (inviteMatch?.[1]) return { activeSpaceId: null, inviteToken: inviteMatch[1] };
-  return { activeSpaceId: null, inviteToken: null };
+  return { activeSpaceId: spaceMatch?.[1] ?? null };
+}
+
+/**
+ * M-8 / C-1 step 1: invite links carry the token (and inviter signing-key fingerprint)
+ * in the fragment (`/join/#<token>.<fingerprint>`, never sent to the server). Legacy
+ * `/join/#<token>` and `/join/<token>` links still work. The fragment is moved into
+ * tab-scoped sessionStorage and the address bar and history entry are scrubbed immediately.
+ */
+function captureInviteToken(): string | null {
+  let raw: string | null = null;
+  const { pathname, hash } = window.location;
+  if (pathname === "/join" || pathname.startsWith("/join/")) {
+    raw = hash.replace(/^#/, "") || pathname.match(/^\/join\/([^/?#]+)/)?.[1] || null;
+    window.history.replaceState(null, "", "/");
+  }
+  try {
+    if (raw) window.sessionStorage.setItem(PENDING_INVITE_KEY, raw);
+    else raw = window.sessionStorage.getItem(PENDING_INVITE_KEY);
+  } catch {
+    // Storage unavailable; keep the in-memory token only
+  }
+  if (!raw) return null;
+  const parsed = parseInviteInput(raw);
+  if (!parsed) return null;
+  return parsed.inviterFingerprint ? `${parsed.token}.${parsed.inviterFingerprint}` : parsed.token;
 }
 
 function AppRouter() {
   const { status, pendingRecoveryKey } = useVault();
+  // Must run before `pathname` is read so the scrubbed path ("/") is what we route on.
+  const [inviteToken] = useState<string | null>(captureInviteToken);
   const [theme, setTheme] = useState<SyzTheme>(readInitialTheme);
   const [pathname, setPathname] = useState(() => window.location.pathname);
   const hasMountedTheme = useRef(false);
@@ -79,7 +106,7 @@ function AppRouter() {
     return <AuthScreen theme={theme} onToggleTheme={toggleTheme} />;
   }
 
-  const { activeSpaceId, inviteToken } = parseRoute(pathname);
+  const { activeSpaceId } = parseRoute(pathname);
   if (activeSpaceId) {
     return (
       <SpaceShell
@@ -109,6 +136,7 @@ export function App() {
         <VaultProvider>
           <ErrorBoundary title="Syz encountered a display error">
             <AppRouter />
+            <PwaUpdateBanner />
           </ErrorBoundary>
         </VaultProvider>
       </Tooltip.Provider>

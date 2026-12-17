@@ -9,13 +9,19 @@ use uuid::Uuid;
 
 use crate::{
     db::{
-        begin_space_tx, ensure_current_epoch, record_activity, required_steward_quorum, AppState,
+        begin_space_tx, begin_space_write_tx, ensure_current_epoch, record_activity,
+        required_steward_quorum, AppState,
+    },
+    domain::{
+        graph::lock_space_graph,
+        validate::{
+            check_envelope_shape, circle_current_epoch, ensure_circles_visible,
+            ensure_no_duplicate_envelopes, insert_envelopes,
+        },
     },
     error::{ApiError, ApiResult},
     middleware::auth::AuthSession,
-    models::{
-        decode_b64, encode_b64, KeyEnvelopeInput, MemberRole, MembershipStatus, CIPHER_SUITE_V1,
-    },
+    models::{decode_b64, encode_b64, KeyEnvelopeInput, MemberRole, MembershipStatus, ScopeType},
     rbac::{require_permission, Permission},
 };
 
@@ -153,25 +159,93 @@ pub async fn approve_membership(
     Path((space_id, membership_id)): Path<(Uuid, Uuid)>,
     Json(req): Json<ApproveMembershipRequest>,
 ) -> ApiResult<StatusCode> {
-    let (mut tx, me) = begin_space_tx(&state.pool, session.user_id, space_id).await?;
+    let (mut tx, me) = begin_space_write_tx(&state.pool, session.user_id, space_id).await?;
     require_permission(me.role, Permission::ApproveMembers)?;
 
-    if req.envelopes.is_empty() {
-        return Err(ApiError::BadRequest(
-            "At least one signed key envelope (current space epoch) is required".to_string(),
+    lock_space_graph(&mut tx, space_id).await?;
+
+    let pending_role: Option<MemberRole> = sqlx::query_scalar(
+        "SELECT role FROM space_memberships WHERE id = $1 AND space_id = $2 AND status = 'pending_approval' FOR UPDATE",
+    )
+    .bind(membership_id)
+    .bind(space_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(pending_role) = pending_role else {
+        return Err(ApiError::NotFound(
+            "Pending membership not found".to_string(),
         ));
+    };
+
+    // H5: a steward-role invite must not bypass the 2-steward quorum.
+    if pending_role == MemberRole::Steward {
+        let (_, steward_count) = required_steward_quorum(&mut tx, space_id).await?;
+        if steward_count >= 2 {
+            return Err(ApiError::conflict(
+                "QUORUM_REQUIRED",
+                "Approve this person with a non-steward role, then propose promote_steward via /approvals",
+            ));
+        }
     }
 
-    let has_current_space_env = req.envelopes.iter().any(|e| {
-        e.scope_id == space_id
-            && e.key_epoch == me.current_space_epoch
-            && e.recipient_membership_id == membership_id
-    });
+    ensure_circles_visible(&mut tx, space_id, &req.target_circle_ids).await?;
+
+    // H13: every envelope must be for this recipient, a scope they will hold,
+    // and an epoch that exists. A current space-epoch envelope is mandatory, and
+    // every target circle needs its current-epoch envelope.
+    let mut checked = Vec::with_capacity(req.envelopes.len());
+    let mut circle_epochs = std::collections::HashMap::new();
+    for cid in &req.target_circle_ids {
+        circle_epochs.insert(*cid, circle_current_epoch(&mut tx, space_id, *cid).await?);
+    }
+    for env in &req.envelopes {
+        let c = check_envelope_shape(env)?;
+        if c.recipient_membership_id != membership_id {
+            return Err(ApiError::BadRequest(
+                "Envelope recipient does not match target membership".to_string(),
+            ));
+        }
+        match c.scope_type {
+            ScopeType::Space => {
+                if c.scope_id != space_id || c.key_epoch > me.current_space_epoch {
+                    return Err(ApiError::BadRequest(
+                        "Space envelope has wrong scope or a future epoch".to_string(),
+                    ));
+                }
+            }
+            ScopeType::Circle => {
+                match circle_epochs.get(&c.scope_id) {
+                    Some(cur) if c.key_epoch <= *cur => {}
+                    _ => return Err(ApiError::BadRequest(
+                        "Circle envelope must target one of target_circle_ids at an existing epoch"
+                            .to_string(),
+                    )),
+                }
+            }
+        }
+        checked.push(c);
+    }
+    ensure_no_duplicate_envelopes(&checked)?;
+
+    let has_current_space_env = checked
+        .iter()
+        .any(|e| e.scope_type == ScopeType::Space && e.key_epoch == me.current_space_epoch);
     if !has_current_space_env {
         return Err(ApiError::key_epoch_stale(me.current_space_epoch, 0));
     }
+    for (cid, cur) in &circle_epochs {
+        let ok = checked.iter().any(|e| {
+            e.scope_type == ScopeType::Circle && e.scope_id == *cid && e.key_epoch == *cur
+        });
+        if !ok {
+            return Err(ApiError::conflict(
+                "CIRCLE_ENVELOPE_MISSING",
+                "Each target circle needs an envelope for its current key epoch",
+            ));
+        }
+    }
 
-    let updated = sqlx::query(
+    sqlx::query(
         r#"
         UPDATE space_memberships
         SET status = 'active', approved_by = $1, approved_at = now(), updated_at = now()
@@ -182,65 +256,9 @@ pub async fn approve_membership(
     .bind(membership_id)
     .bind(space_id)
     .execute(&mut *tx)
-    .await?
-    .rows_affected();
+    .await?;
 
-    if updated == 0 {
-        return Err(ApiError::NotFound(
-            "Pending membership not found".to_string(),
-        ));
-    }
-
-    for env in &req.envelopes {
-        if env.recipient_membership_id != membership_id {
-            return Err(ApiError::BadRequest(
-                "Envelope recipient does not match target membership".to_string(),
-            ));
-        }
-        if env.cipher_suite != CIPHER_SUITE_V1 {
-            return Err(ApiError::BadRequest("Unsupported cipher suite".to_string()));
-        }
-        let wrapped = decode_b64(&env.wrapped_key_b64, "wrapped_key_b64")?;
-        let sig = decode_b64(&env.signature_b64, "signature_b64")?;
-        // Plain INSERT (no ON CONFLICT arbiter): PostgreSQL enforces the FOR SELECT RLS
-        // policy (`key_envelopes_select_own`) on arbiter-targeted upserts, which would reject
-        // stewards inserting envelopes for another user. Savepoint handles rare duplicates.
-        sqlx::query("SAVEPOINT syz_ke_ins")
-            .execute(&mut *tx)
-            .await?;
-        let ins_res = sqlx::query(
-            r#"
-            INSERT INTO key_envelopes (
-              space_id, scope_type, scope_id, key_epoch, cipher_suite,
-              recipient_membership_id, wrapped_key, wrapped_by_membership_id, signature
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-            "#,
-        )
-        .bind(space_id)
-        .bind(env.scope_type)
-        .bind(env.scope_id)
-        .bind(env.key_epoch)
-        .bind(&env.cipher_suite)
-        .bind(membership_id)
-        .bind(&wrapped)
-        .bind(me.id)
-        .bind(&sig)
-        .execute(&mut *tx)
-        .await;
-        match ins_res {
-            Ok(_) => {
-                sqlx::query("RELEASE SAVEPOINT syz_ke_ins")
-                    .execute(&mut *tx)
-                    .await?;
-            }
-            Err(sqlx::Error::Database(db_err)) if db_err.code().as_deref() == Some("23505") => {
-                sqlx::query("ROLLBACK TO SAVEPOINT syz_ke_ins")
-                    .execute(&mut *tx)
-                    .await?;
-            }
-            Err(e) => return Err(e.into()),
-        }
-    }
+    insert_envelopes(&mut tx, space_id, me.id, &checked).await?;
 
     for circle_id in &req.target_circle_ids {
         sqlx::query(
@@ -274,7 +292,7 @@ pub async fn update_my_alias(
     Path(space_id): Path<Uuid>,
     Json(req): Json<UpdateMyAliasRequest>,
 ) -> ApiResult<StatusCode> {
-    let (mut tx, me) = begin_space_tx(&state.pool, session.user_id, space_id).await?;
+    let (mut tx, me) = begin_space_write_tx(&state.pool, session.user_id, space_id).await?;
     ensure_current_epoch(me.current_space_epoch, req.key_epoch)?;
     let alias_ct = decode_b64(&req.alias_ct_b64, "alias_ct_b64")?;
 
@@ -297,11 +315,12 @@ pub async fn update_role(
     Path((space_id, membership_id)): Path<(Uuid, Uuid)>,
     Json(req): Json<UpdateRoleRequest>,
 ) -> ApiResult<StatusCode> {
-    let (mut tx, me) = begin_space_tx(&state.pool, session.user_id, space_id).await?;
+    let (mut tx, me) = begin_space_write_tx(&state.pool, session.user_id, space_id).await?;
     require_permission(me.role, Permission::ApproveMembers)?;
 
+    lock_space_graph(&mut tx, space_id).await?;
     let current_role: Option<MemberRole> = sqlx::query_scalar(
-        "SELECT role FROM space_memberships WHERE id = $1 AND space_id = $2 AND status = 'active'",
+        "SELECT role FROM space_memberships WHERE id = $1 AND space_id = $2 AND status = 'active' FOR UPDATE",
     )
     .bind(membership_id)
     .bind(space_id)
@@ -320,10 +339,27 @@ pub async fn update_role(
             "Demoting a steward requires submitting a demote_steward approval via /approvals",
         ));
     }
+    if current_role == req.role {
+        tx.commit().await?;
+        return Ok(StatusCode::NO_CONTENT);
+    }
+    // H5: promotion to steward is governed by the same quorum as demotion.
+    if req.role == MemberRole::Steward {
+        let (_, steward_count) = required_steward_quorum(&mut tx, space_id).await?;
+        if steward_count >= 2 {
+            return Err(ApiError::conflict(
+                "QUORUM_REQUIRED",
+                "Promoting to steward requires a promote_steward approval via /approvals",
+            ));
+        }
+    }
 
-    sqlx::query("UPDATE space_memberships SET role = $1, updated_at = now() WHERE id = $2")
+    sqlx::query(
+        "UPDATE space_memberships SET role = $1, updated_at = now() WHERE id = $2 AND space_id = $3",
+    )
         .bind(req.role)
         .bind(membership_id)
+        .bind(space_id)
         .execute(&mut *tx)
         .await?;
 
@@ -347,8 +383,9 @@ pub async fn revoke_membership(
     session: AuthSession,
     Path((space_id, membership_id)): Path<(Uuid, Uuid)>,
 ) -> ApiResult<Json<RevokeMembershipResponse>> {
-    let (mut tx, me) = begin_space_tx(&state.pool, session.user_id, space_id).await?;
+    let (mut tx, me) = begin_space_write_tx(&state.pool, session.user_id, space_id).await?;
     require_permission(me.role, Permission::RemoveMembers)?;
+    lock_space_graph(&mut tx, space_id).await?;
 
     let target_role: Option<(MemberRole, MembershipStatus)> = sqlx::query_as(
         "SELECT role, status FROM space_memberships WHERE id = $1 AND space_id = $2",
@@ -395,6 +432,15 @@ pub async fn perform_revoke(
     actor_id: Uuid,
     membership_id: Uuid,
 ) -> ApiResult<i64> {
+    // C3: envelope/circle-membership removal goes through a SECURITY DEFINER helper;
+    // plain DELETEs were filtered to zero rows by the SELECT policies. Must run
+    // before the status change (the actor may be the revoked steward themself).
+    sqlx::query("SELECT syz_remove_member_access($1, $2, NULL)")
+        .bind(space_id)
+        .bind(membership_id)
+        .execute(&mut **tx)
+        .await?;
+
     sqlx::query(
         "UPDATE space_memberships SET status = 'revoked', updated_at = now() WHERE id = $1 AND space_id = $2",
     )
@@ -403,13 +449,7 @@ pub async fn perform_revoke(
     .execute(&mut **tx)
     .await?;
 
-    sqlx::query("DELETE FROM key_envelopes WHERE space_id = $1 AND recipient_membership_id = $2")
-        .bind(space_id)
-        .bind(membership_id)
-        .execute(&mut **tx)
-        .await?;
-
-    sqlx::query("DELETE FROM circle_memberships WHERE space_id = $1 AND membership_id = $2")
+    sqlx::query("DELETE FROM steward_approvals WHERE space_id = $1 AND steward_membership_id = $2")
         .bind(space_id)
         .bind(membership_id)
         .execute(&mut **tx)

@@ -8,12 +8,15 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
-    db::{begin_space_tx, ensure_current_epoch, record_activity, AppState},
-    domain::graph::{ensure_no_cycle, lock_space_graph, recompute_space_readiness},
+    db::{begin_space_tx, begin_space_write_tx, ensure_writable_epoch, record_activity, AppState},
+    domain::{
+        graph::{ensure_no_cycle, lock_space_graph, recompute_space_readiness},
+        validate::{double_option, ensure_active_memberships},
+    },
     error::{ApiError, ApiResult},
     middleware::auth::AuthSession,
     models::{
-        decode_b64, encode_b64, MemberRole, ResourceKind, ResourceStatus, ScopeType, UrgencyLevel,
+        decode_b64, encode_b64, ResourceKind, ResourceStatus, ScopeType, UrgencyLevel,
         VisibilityTier, CIPHER_SUITE_V1,
     },
     rbac::{require_permission, Permission},
@@ -70,6 +73,8 @@ pub struct UpdateResourceRequest {
     pub expected_version: i32,
     pub kind: Option<ResourceKind>,
     pub status: Option<ResourceStatus>,
+    /// absent = keep, null = clear, value = set (H10).
+    #[serde(default, deserialize_with = "double_option")]
     pub custodian_membership_id: Option<Option<Uuid>>,
     pub key_epoch: Option<i32>,
     pub payload_ct_b64: Option<String>,
@@ -130,13 +135,19 @@ pub async fn list_resources(
         DateTime<Utc>,
     )> = sqlx::query_as(
         r#"
-        SELECT id, space_id, scope_goal_id, is_shared, payload_scope, payload_scope_id,
-               kind, status, custodian_membership_id, produced_by_goal_id,
-               key_epoch, payload_ct, version, created_at, updated_at
-        FROM resources
-        WHERE space_id = $1
-          AND (is_shared = true OR ($2::uuid IS NOT NULL AND scope_goal_id = $2))
-        ORDER BY updated_at DESC
+        SELECT r.id, r.space_id,
+               -- H3: never reveal ids of goals the caller cannot see (goals RLS applies).
+               CASE WHEN EXISTS (SELECT 1 FROM goals g WHERE g.id = r.scope_goal_id)
+                    THEN r.scope_goal_id END,
+               r.is_shared, r.payload_scope, r.payload_scope_id,
+               r.kind, r.status, r.custodian_membership_id,
+               CASE WHEN EXISTS (SELECT 1 FROM goals g WHERE g.id = r.produced_by_goal_id)
+                    THEN r.produced_by_goal_id END,
+               r.key_epoch, r.payload_ct, r.version, r.created_at, r.updated_at
+        FROM resources r
+        WHERE r.space_id = $1
+          AND (r.is_shared = true OR ($2::uuid IS NOT NULL AND r.scope_goal_id = $2))
+        ORDER BY r.updated_at DESC
         LIMIT 500
         "#,
     )
@@ -193,9 +204,12 @@ pub async fn create_resource(
     Path(space_id): Path<Uuid>,
     Json(req): Json<CreateResourceRequest>,
 ) -> ApiResult<(StatusCode, Json<ResourceDto>)> {
-    let (mut tx, me) = begin_space_tx(&state.pool, session.user_id, space_id).await?;
+    let (mut tx, me) = begin_space_write_tx(&state.pool, session.user_id, space_id).await?;
     require_permission(me.role, Permission::EditGraph)?;
 
+    if let Some(c) = req.custodian_membership_id {
+        ensure_active_memberships(&mut tx, space_id, &[c]).await?;
+    }
     // Explicit sharing: every new resource starts local (is_shared = false) encrypted under its goal's scope.
     let goal = fetch_goal_dto(&mut tx, space_id, req.scope_goal_id).await?;
     let (payload_scope, payload_scope_id, expected_ep) = if goal.visibility == VisibilityTier::Space
@@ -215,7 +229,16 @@ pub async fn create_resource(
         .await?;
         (ScopeType::Circle, cid, ep)
     };
-    ensure_current_epoch(expected_ep, req.key_epoch)?;
+    ensure_writable_epoch(
+        &mut tx,
+        space_id,
+        payload_scope,
+        payload_scope_id,
+        expected_ep,
+        req.key_epoch,
+        1,
+    )
+    .await?;
     let payload_ct = decode_b64(&req.payload_ct_b64, "payload_ct_b64")?;
 
     sqlx::query(
@@ -285,7 +308,7 @@ pub async fn update_resource(
     Path((space_id, resource_id)): Path<(Uuid, Uuid)>,
     Json(req): Json<UpdateResourceRequest>,
 ) -> ApiResult<StatusCode> {
-    let (mut tx, me) = begin_space_tx(&state.pool, session.user_id, space_id).await?;
+    let (mut tx, me) = begin_space_write_tx(&state.pool, session.user_id, space_id).await?;
     require_permission(me.role, Permission::EditGraph)?;
 
     let row: Option<(ScopeType, Uuid, i32)> = sqlx::query_as(
@@ -320,14 +343,21 @@ pub async fn update_resource(
             )
             .await?
         };
-        ensure_current_epoch(expected_ep, ep)?;
+        ensure_writable_epoch(&mut tx, space_id, p_scope, p_scope_id, expected_ep, ep, 1).await?;
         let ct = decode_b64(ct_b64, "payload_ct_b64")?;
-        sqlx::query("UPDATE resources SET payload_ct = $1, key_epoch = $2 WHERE id = $3")
-            .bind(&ct)
-            .bind(ep)
-            .bind(resource_id)
-            .execute(&mut *tx)
-            .await?;
+        sqlx::query(
+            "UPDATE resources SET payload_ct = $1, key_epoch = $2 WHERE id = $3 AND space_id = $4",
+        )
+        .bind(&ct)
+        .bind(ep)
+        .bind(resource_id)
+        .bind(space_id)
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    if let Some(Some(c)) = req.custodian_membership_id {
+        ensure_active_memberships(&mut tx, space_id, &[c]).await?;
     }
 
     let affected = sqlx::query(
@@ -335,6 +365,7 @@ pub async fn update_resource(
         UPDATE resources
         SET kind = COALESCE($1, kind),
             status = COALESCE($2, status),
+            custodian_membership_id = CASE WHEN $6 THEN $7 ELSE custodian_membership_id END,
             version = version + 1,
             updated_at = now()
         WHERE id = $3 AND space_id = $4 AND version = $5
@@ -345,20 +376,14 @@ pub async fn update_resource(
     .bind(resource_id)
     .bind(space_id)
     .bind(req.expected_version)
+    .bind(req.custodian_membership_id.is_some())
+    .bind(req.custodian_membership_id.flatten())
     .execute(&mut *tx)
     .await?
     .rows_affected();
 
     if affected == 0 {
         return Err(ApiError::version_conflict());
-    }
-
-    if let Some(cust) = req.custodian_membership_id {
-        sqlx::query("UPDATE resources SET custodian_membership_id = $1 WHERE id = $2")
-            .bind(cust)
-            .bind(resource_id)
-            .execute(&mut *tx)
-            .await?;
     }
 
     recompute_space_readiness(&mut tx, space_id).await?;
@@ -372,15 +397,49 @@ pub async fn share_resource(
     Path((space_id, resource_id)): Path<(Uuid, Uuid)>,
     Json(req): Json<ShareResourceRequest>,
 ) -> ApiResult<StatusCode> {
-    let (mut tx, me) = begin_space_tx(&state.pool, session.user_id, space_id).await?;
+    let (mut tx, me) = begin_space_write_tx(&state.pool, session.user_id, space_id).await?;
     require_permission(me.role, Permission::EditGraph)?;
-    ensure_current_epoch(me.current_space_epoch, req.key_epoch)?;
+    ensure_writable_epoch(
+        &mut tx,
+        space_id,
+        ScopeType::Space,
+        space_id,
+        me.current_space_epoch,
+        req.key_epoch,
+        1,
+    )
+    .await?;
     let ct = decode_b64(&req.payload_ct_b64, "payload_ct_b64")?;
+
+    // L5: a missing/invisible resource is 404, not a version conflict.
+    let scope_goal: Option<Option<Uuid>> =
+        sqlx::query_scalar("SELECT scope_goal_id FROM resources WHERE id = $1 AND space_id = $2")
+            .bind(resource_id)
+            .bind(space_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let Some(scope_goal) = scope_goal else {
+        return Err(ApiError::NotFound("Resource not found".to_string()));
+    };
+    // H3: once shared space-wide, the resource must not keep pointing at a goal that
+    // most members cannot see.
+    let keep_scope_goal = match scope_goal {
+        Some(gid) => {
+            sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS (SELECT 1 FROM goals WHERE id = $1 AND visibility = 'space')",
+            )
+            .bind(gid)
+            .fetch_one(&mut *tx)
+            .await?
+        }
+        None => false,
+    };
 
     let affected = sqlx::query(
         r#"
         UPDATE resources
         SET is_shared = true,
+            scope_goal_id = CASE WHEN $6 THEN scope_goal_id ELSE NULL END,
             payload_scope = 'space',
             payload_scope_id = $1,
             key_epoch = $2,
@@ -395,6 +454,7 @@ pub async fn share_resource(
     .bind(&ct)
     .bind(resource_id)
     .bind(req.expected_version)
+    .bind(keep_scope_goal)
     .execute(&mut *tx)
     .await?
     .rows_affected();
@@ -426,18 +486,22 @@ pub async fn promote_to_goal(
     Path((space_id, resource_id)): Path<(Uuid, Uuid)>,
     Json(req): Json<PromoteResourceRequest>,
 ) -> ApiResult<(StatusCode, Json<PromoteResourceResponse>)> {
-    let (mut tx, me) = begin_space_tx(&state.pool, session.user_id, space_id).await?;
+    let (mut tx, me) = begin_space_write_tx(&state.pool, session.user_id, space_id).await?;
     require_permission(me.role, Permission::EditGraph)?;
     lock_space_graph(&mut tx, space_id).await?;
 
-    let row: Option<(ScopeType, Uuid, Option<Uuid>)> = sqlx::query_as(
-        "SELECT payload_scope, payload_scope_id, produced_by_goal_id FROM resources WHERE id = $1 AND space_id = $2",
+    let row: Option<(ScopeType, Uuid, Option<Uuid>, Option<VisibilityTier>)> = sqlx::query_as(
+        r#"
+        SELECT r.payload_scope, r.payload_scope_id, r.produced_by_goal_id,
+               (SELECT g.visibility FROM goals g WHERE g.id = r.scope_goal_id)
+        FROM resources r WHERE r.id = $1 AND r.space_id = $2
+        "#,
     )
     .bind(resource_id)
     .bind(space_id)
     .fetch_optional(&mut *tx)
     .await?;
-    let Some((p_scope, p_scope_id, existing_producer)) = row else {
+    let Some((p_scope, p_scope_id, existing_producer, scope_goal_visibility)) = row else {
         return Err(ApiError::NotFound("Resource not found".to_string()));
     };
     if existing_producer.is_some() {
@@ -458,9 +522,24 @@ pub async fn promote_to_goal(
             Some(p_scope_id),
         )
         .await?;
-        (VisibilityTier::Restricted, Some(p_scope_id), ep)
+        // L4: mirror the owning goal's tier (circle vs restricted) instead of always
+        // forcing Restricted.
+        let tier = match scope_goal_visibility {
+            Some(VisibilityTier::Circle) => VisibilityTier::Circle,
+            _ => VisibilityTier::Restricted,
+        };
+        (tier, Some(p_scope_id), ep)
     };
-    ensure_current_epoch(expected_ep, req.key_epoch)?;
+    ensure_writable_epoch(
+        &mut tx,
+        space_id,
+        p_scope,
+        p_scope_id,
+        expected_ep,
+        req.key_epoch,
+        1,
+    )
+    .await?;
     let goal_ct = decode_b64(&req.goal_payload_ct_b64, "goal_payload_ct_b64")?;
 
     sqlx::query(
@@ -500,10 +579,11 @@ pub async fn promote_to_goal(
     }
 
     sqlx::query(
-        "UPDATE resources SET produced_by_goal_id = $1, version = version + 1, updated_at = now() WHERE id = $2",
+        "UPDATE resources SET produced_by_goal_id = $1, version = version + 1, updated_at = now() WHERE id = $2 AND space_id = $3",
     )
     .bind(req.new_goal_id)
     .bind(resource_id)
+    .bind(space_id)
     .execute(&mut *tx)
     .await?;
 
@@ -515,7 +595,7 @@ pub async fn promote_to_goal(
         "resource.promoted_to_goal",
         "resource",
         resource_id,
-        serde_json::json!({ "produced_by_goal_id": req.new_goal_id }),
+        serde_json::json!({}),
     )
     .await?;
 
@@ -534,7 +614,7 @@ pub async fn soft_delete_resource(
     session: AuthSession,
     Path((space_id, resource_id)): Path<(Uuid, Uuid)>,
 ) -> ApiResult<StatusCode> {
-    let (mut tx, me) = begin_space_tx(&state.pool, session.user_id, space_id).await?;
+    let (mut tx, me) = begin_space_write_tx(&state.pool, session.user_id, space_id).await?;
     require_permission(me.role, Permission::EditGraph)?;
     lock_space_graph(&mut tx, space_id).await?;
     sqlx::query("SELECT set_config('app.include_deleted', 'true', true)")
@@ -557,24 +637,22 @@ pub async fn soft_delete_resource(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// L9/H7: shared resources are steward-only; local ones steward or the goal's creator.
 pub async fn shred_resource(
     State(state): State<AppState>,
     session: AuthSession,
     Path((space_id, resource_id)): Path<(Uuid, Uuid)>,
 ) -> ApiResult<StatusCode> {
-    let (mut tx, me) = begin_space_tx(&state.pool, session.user_id, space_id).await?;
-    if me.role != MemberRole::Steward {
-        require_permission(me.role, Permission::EditGraph)?;
-    }
-    lock_space_graph(&mut tx, space_id).await?;
-    sqlx::query("SELECT set_config('app.include_deleted', 'true', true)")
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query("DELETE FROM resources WHERE id = $1 AND space_id = $2")
-        .bind(resource_id)
+    let (mut tx, me) = begin_space_write_tx(&state.pool, session.user_id, space_id).await?;
+    require_permission(me.role, Permission::EditGraph)?;
+    let deleted: bool = sqlx::query_scalar("SELECT syz_hard_delete_resource($1, $2, false)")
         .bind(space_id)
-        .execute(&mut *tx)
+        .bind(resource_id)
+        .fetch_one(&mut *tx)
         .await?;
+    if !deleted {
+        return Err(ApiError::NotFound("Resource not found".to_string()));
+    }
     recompute_space_readiness(&mut tx, space_id).await?;
     tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)

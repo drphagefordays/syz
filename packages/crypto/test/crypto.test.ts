@@ -34,6 +34,7 @@ const GOAL_2 = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
 const STEWARD_ID = "00000000-0000-4000-8000-000000000001";
 const MEMBER_ID = "00000000-0000-4000-8000-000000000002";
 const REVOKED_ID = "00000000-0000-4000-8000-000000000003";
+const USER_ID = "99999999-9999-4999-8999-999999999999";
 
 async function expectCryptoError(fn: () => Promise<unknown>, code: string): Promise<void> {
   try {
@@ -68,7 +69,14 @@ describe("256-byte bucket padding", () => {
 describe("payload encryption & AAD binding", () => {
   it("encrypts and decrypts payloads with random IVs and constant-bucket sizes", async () => {
     const key = await generateScopeKey({ extractable: false });
-    const meta = { spaceId: SPACE_A, entityType: "goal" as const, entityId: GOAL_1, keyEpoch: 1 };
+    const meta = {
+      spaceId: SPACE_A,
+      scopeType: "space" as const,
+      scopeId: SPACE_A,
+      entityType: "goal" as const,
+      entityId: GOAL_1,
+      keyEpoch: 1,
+    };
     const ct1 = await encryptPayload(key, { title: "a" }, meta);
     const ct2 = await encryptPayload(key, { title: "a slightly longer goal title" }, meta);
     const ct3 = await encryptPayload(key, { title: "a" }, meta);
@@ -76,7 +84,7 @@ describe("payload encryption & AAD binding", () => {
     // Same 256-byte bucket + 1 version + 12 IV + 16 GCM tag = 285 bytes
     expect(ct1.byteLength).toBe(285);
     expect(ct2.byteLength).toBe(285);
-    expect(ct1).not.toEqual(ct3); // fresh random IV + random pad bytes
+    expect(ct1).not.toEqual(ct3); // fresh random IV
 
     const decoded = await decryptPayload<{ title: string }>(key, ct2, meta);
     expect(decoded.title).toBe("a slightly longer goal title");
@@ -90,7 +98,14 @@ describe("payload encryption & AAD binding", () => {
 
   it("rejects AAD swaps across goal, space, entityType, and keyEpoch", async () => {
     const key = await generateScopeKey();
-    const meta = { spaceId: SPACE_A, entityType: "goal" as const, entityId: GOAL_1, keyEpoch: 2 };
+    const meta = {
+      spaceId: SPACE_A,
+      scopeType: "space" as const,
+      scopeId: SPACE_A,
+      entityType: "goal" as const,
+      entityId: GOAL_1,
+      keyEpoch: 2,
+    };
     const ct = await encryptPayload(key, { title: "Sensitive goal" }, meta);
 
     await expectCryptoError(
@@ -113,7 +128,14 @@ describe("payload encryption & AAD binding", () => {
 
   it("rejects tampered IV, ciphertext, and auth tag", async () => {
     const key = await generateScopeKey();
-    const meta = { spaceId: SPACE_A, entityType: "goal" as const, entityId: GOAL_1, keyEpoch: 1 };
+    const meta = {
+      spaceId: SPACE_A,
+      scopeType: "space" as const,
+      scopeId: SPACE_A,
+      entityType: "goal" as const,
+      entityId: GOAL_1,
+      keyEpoch: 1,
+    };
     const ct = await encryptPayload(key, { title: "Integrity check" }, meta);
 
     const badIv = ct.slice();
@@ -155,16 +177,21 @@ describe("recovery keys & identity backups", () => {
     const prf = randomBytes(32);
     const { raw: recovery } = await generateRecoveryKey();
 
-    const prfBlob = await exportIdentityBackup(initial, prf, "prf");
-    const recBlob = await exportIdentityBackup(initial, recovery, "recovery");
-    const pwBlob = await exportIdentityBackup(initial, "correct horse battery staple", "passphrase");
+    const prfBlob = await exportIdentityBackup(initial, prf, "prf", { userId: USER_ID });
+    const recBlob = await exportIdentityBackup(initial, recovery, "recovery", { userId: USER_ID });
+    const pwBlob = await exportIdentityBackup(initial, "correct horse battery staple", "passphrase", {
+      userId: USER_ID,
+    });
 
-    const restoredPrf = await importIdentityBackup(prfBlob, prf, "prf");
-    const restoredRec = await importIdentityBackup(recBlob, recovery, "recovery");
+    const restoredPrf = await importIdentityBackup(prfBlob, prf, "prf", { userId: USER_ID });
+    const restoredRec = await importIdentityBackup(recBlob, recovery, "recovery", {
+      userId: USER_ID,
+    });
     const restoredPw = await importIdentityBackup(
       pwBlob,
       "correct horse battery staple",
-      "passphrase"
+      "passphrase",
+      { userId: USER_ID }
     );
 
     for (const id of [restoredPrf, restoredRec, restoredPw]) {
@@ -176,11 +203,11 @@ describe("recovery keys & identity backups", () => {
 
     // Wrong secret or cross-context AAD fails
     await expectCryptoError(
-      () => importIdentityBackup(recBlob, randomBytes(32), "recovery"),
+      () => importIdentityBackup(recBlob, randomBytes(32), "recovery", { userId: USER_ID }),
       "DECRYPTION_FAILED"
     );
     await expectCryptoError(
-      () => importIdentityBackup(recBlob, recovery, "prf"),
+      () => importIdentityBackup(recBlob, recovery, "prf", { userId: USER_ID }),
       "DECRYPTION_FAILED"
     );
   });
@@ -210,6 +237,7 @@ describe("signed key envelopes, epoch keyring & offline space recovery", () => {
     const memberKey = await unwrapScopeKeyEnvelope({
       envelope,
       recipientEncPriv: member.enc.privateKey,
+      recipientEncPubSpki: member.encPubSpki,
       stewardSigPubSpki: steward.sigPubSpki,
     });
     expect(memberKey.extractable).toBe(false);
@@ -218,6 +246,7 @@ describe("signed key envelopes, epoch keyring & offline space recovery", () => {
     const stewardVolatile = await unwrapScopeKeyEnvelope({
       envelope,
       recipientEncPriv: member.enc.privateKey,
+      recipientEncPubSpki: member.encPubSpki,
       stewardSigPubSpki: steward.sigPubSpki,
       extractable: true,
     });
@@ -229,6 +258,7 @@ describe("signed key envelopes, epoch keyring & offline space recovery", () => {
         unwrapScopeKeyEnvelope({
           envelope,
           recipientEncPriv: member.enc.privateKey,
+      recipientEncPubSpki: member.encPubSpki,
           stewardSigPubSpki: impostor.sigPubSpki,
         }),
       "INVALID_SIGNATURE"
@@ -240,6 +270,7 @@ describe("signed key envelopes, epoch keyring & offline space recovery", () => {
         unwrapScopeKeyEnvelope({
           envelope: { ...envelope, keyEpoch: 2 },
           recipientEncPriv: member.enc.privateKey,
+      recipientEncPubSpki: member.encPubSpki,
           stewardSigPubSpki: steward.sigPubSpki,
         }),
       "INVALID_SIGNATURE"
@@ -251,6 +282,7 @@ describe("signed key envelopes, epoch keyring & offline space recovery", () => {
         unwrapScopeKeyEnvelope({
           envelope,
           recipientEncPriv: impostor.enc.privateKey,
+          recipientEncPubSpki: member.encPubSpki,
           stewardSigPubSpki: steward.sigPubSpki,
         }),
       "DECRYPTION_FAILED"
@@ -306,6 +338,7 @@ describe("signed key envelopes, epoch keyring & offline space recovery", () => {
       await unwrapScopeKeyEnvelope({
         envelope: epoch1.envelopes.find((e) => e.recipientMembershipId === MEMBER_ID)!,
         recipientEncPriv: member.enc.privateKey,
+      recipientEncPubSpki: member.encPubSpki,
         stewardSigPubSpki: steward.sigPubSpki,
       })
     );
@@ -314,6 +347,7 @@ describe("signed key envelopes, epoch keyring & offline space recovery", () => {
       await unwrapScopeKeyEnvelope({
         envelope: epoch2.envelopes.find((e) => e.recipientMembershipId === MEMBER_ID)!,
         recipientEncPriv: member.enc.privateKey,
+      recipientEncPubSpki: member.encPubSpki,
         stewardSigPubSpki: steward.sigPubSpki,
       })
     );
@@ -356,7 +390,7 @@ describe("safety codes & ciphertext-only cache", () => {
       encPubSpki: a.encPubSpki,
       sigPubSpki: a.sigPubSpki,
     });
-    expect(single).toMatch(/^\d{4}( \d{4}){5}$/);
+    expect(single).toMatch(/^\d{5}( \d{5}){5}$/);
 
     const ab = await computeMutualSafetyCode({
       spaceId: SPACE_A,
@@ -401,6 +435,8 @@ describe("safety codes & ciphertext-only cache", () => {
       entityType: "goal",
       entityId: GOAL_1,
       keyEpoch: 1,
+      scopeType: "space",
+      scopeId: SPACE_A,
     });
     await cache.putCiphertext({
       key: `${SPACE_A}:goal:${GOAL_1}`,

@@ -42,6 +42,7 @@ pub enum StewardActionType {
     ShredCircle,
     RemoveSteward,
     DemoteSteward,
+    PromoteSteward,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, sqlx::Type)]
@@ -129,7 +130,7 @@ pub enum RequirementRole {
     RequiresAccess,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, sqlx::Type)]
+#[derive(Debug, Clone, Copy, PartialEq, Hash, Eq, Serialize, Deserialize, sqlx::Type)]
 #[sqlx(type_name = "goal_edge_type", rename_all = "snake_case")]
 #[serde(rename_all = "snake_case")]
 pub enum GoalEdgeType {
@@ -219,7 +220,11 @@ pub struct KeyEnvelopeDto {
     pub cipher_suite: String,
     pub recipient_membership_id: Uuid,
     pub wrapped_by_membership_id: Uuid,
+    /// Signer's identity signing key as the SERVER reports it. Clients must not trust
+    /// it blindly: pin it (TOFU) or compare with their own key (crypto C-1).
     pub wrapped_by_sig_pub_b64: String,
+    /// Signer's membership status; 'revoked' signers' historical envelopes stay readable (C4).
+    pub wrapped_by_status: MembershipStatus,
     pub wrapped_key_b64: String,
     pub signature_b64: String,
 }
@@ -227,6 +232,24 @@ pub struct KeyEnvelopeDto {
 pub fn decode_b64(input: &str, field: &str) -> Result<Vec<u8>, ApiError> {
     B64.decode(input.trim())
         .map_err(|_| ApiError::BadRequest(format!("Invalid base64 in field '{field}'")))
+}
+
+/// M4: decode with an upper bound on the decoded size, checked on the encoded
+/// length first so oversized input is rejected before allocation.
+pub fn decode_b64_bounded(input: &str, field: &str, max_bytes: usize) -> Result<Vec<u8>, ApiError> {
+    let trimmed = input.trim();
+    if trimmed.len() > max_bytes.div_ceil(3) * 4 + 4 {
+        return Err(ApiError::BadRequest(format!(
+            "Field '{field}' is too large"
+        )));
+    }
+    let out = decode_b64(trimmed, field)?;
+    if out.len() > max_bytes || out.is_empty() {
+        return Err(ApiError::BadRequest(format!(
+            "Field '{field}' must be between 1 and {max_bytes} bytes"
+        )));
+    }
+    Ok(out)
 }
 
 pub fn encode_b64(bytes: &[u8]) -> String {

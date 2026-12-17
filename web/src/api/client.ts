@@ -535,6 +535,8 @@ export const api = {
         goal_payload_ct_b64: string;
         methods?: { id: string; payload_ct_b64: string }[];
         local_resources?: { id: string; payload_ct_b64: string }[];
+        contribution_notes?: { id: string; payload_ct_b64: string }[];
+        expected_version?: number;
       }
     ) =>
       request<void>(`/spaces/${spaceId}/goals/${goalId}/visibility`, {

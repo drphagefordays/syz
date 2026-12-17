@@ -3,6 +3,7 @@ use axum::{
     http::StatusCode,
     Json,
 };
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -39,6 +40,8 @@ pub struct SpaceSummaryDto {
     pub alias_ct_b64: Option<String>,
     pub pending_approval_count: i64,
     pub active_steward_count: i64,
+    /// M-6: set when someone who held the space key lost access; cleared by rotation.
+    pub rotation_required_since: Option<DateTime<Utc>>,
 }
 
 #[derive(Serialize)]
@@ -158,10 +161,12 @@ pub async fn list_my_spaces(
         Option<String>,
         Option<Vec<u8>>,
         Option<Vec<u8>>,
+        Option<DateTime<Utc>>,
     )> = sqlx::query_as(
         r#"
         SELECT sm.space_id, sm.id, sm.role, sm.status,
-               s.current_key_epoch, s.key_epoch, s.cipher_suite, s.payload_ct, sm.alias_ct
+               s.current_key_epoch, s.key_epoch, s.cipher_suite, s.payload_ct, sm.alias_ct,
+               s.rotation_required_since
         FROM space_memberships sm
         LEFT JOIN spaces s ON s.id = sm.space_id AND sm.status = 'active'
         WHERE sm.user_id = $1 AND sm.status IN ('active', 'pending_approval')
@@ -173,7 +178,7 @@ pub async fn list_my_spaces(
     .await?;
 
     let mut out = Vec::with_capacity(rows.len());
-    for (space_id, membership_id, role, status, cur_ep, ep, suite, payload, alias) in rows {
+    for (space_id, membership_id, role, status, cur_ep, ep, suite, payload, alias, rot) in rows {
         let mut pending_count = 0i64;
         let mut steward_count = 0i64;
         if status == MembershipStatus::Active {
@@ -204,6 +209,7 @@ pub async fn list_my_spaces(
             alias_ct_b64: alias.as_deref().map(encode_b64),
             pending_approval_count: pending_count,
             active_steward_count: steward_count,
+            rotation_required_since: rot,
         });
     }
 
@@ -219,8 +225,9 @@ pub async fn get_space(
     let (mut tx, me) = begin_space_tx(&state.pool, session.user_id, space_id).await?;
     require_permission(me.role, Permission::ViewSpace)?;
 
-    let (cur_ep, ep, suite, payload): (i32, i32, String, Vec<u8>) = sqlx::query_as(
-        "SELECT current_key_epoch, key_epoch, cipher_suite, payload_ct FROM spaces WHERE id = $1",
+    let (cur_ep, ep, suite, payload, rot): (i32, i32, String, Vec<u8>, Option<DateTime<Utc>>) =
+        sqlx::query_as(
+        "SELECT current_key_epoch, key_epoch, cipher_suite, payload_ct, rotation_required_since FROM spaces WHERE id = $1",
     )
     .bind(space_id)
     .fetch_one(&mut *tx)
@@ -258,5 +265,6 @@ pub async fn get_space(
         alias_ct_b64: alias.as_deref().map(encode_b64),
         pending_approval_count: pending_count,
         active_steward_count: steward_count,
+        rotation_required_since: rot,
     }))
 }

@@ -8,16 +8,17 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
-    db::{begin_space_tx, ensure_current_epoch, record_activity, AppState},
+    db::{begin_space_tx, begin_space_write_tx, record_activity, AppState},
     domain::{
         graph::{ensure_no_cycle, lock_space_graph, recompute_space_readiness},
         state_machine::validate_method_transition,
+        validate::double_option,
     },
     error::{ApiError, ApiResult},
     middleware::auth::AuthSession,
-    models::{decode_b64, encode_b64, MemberRole, MethodStatus, RequirementRole},
+    models::{decode_b64, encode_b64, MethodStatus, RequirementRole},
     rbac::{require_permission, Permission},
-    routes::goals::{expected_scope_epoch, fetch_goal_dto},
+    routes::goals::{ensure_writable_scope, fetch_goal_dto},
 };
 
 #[derive(Debug, Serialize)]
@@ -75,8 +76,11 @@ pub struct UpdateMethodRequest {
     pub expected_version: i32,
     pub status: Option<MethodStatus>,
     pub no_resource_needed: Option<bool>,
+    /// absent = keep, null = clear, value = set (H10).
+    #[serde(default, deserialize_with = "double_option")]
     pub estimated_minutes: Option<Option<i32>>,
     pub capacity_min: Option<i32>,
+    #[serde(default, deserialize_with = "double_option")]
     pub capacity_max: Option<Option<i32>>,
     pub sort_order: Option<i32>,
     pub key_epoch: Option<i32>,
@@ -214,19 +218,20 @@ pub async fn create_method(
     Path((space_id, goal_id)): Path<(Uuid, Uuid)>,
     Json(req): Json<CreateMethodRequest>,
 ) -> ApiResult<(StatusCode, Json<MethodDto>)> {
-    let (mut tx, me) = begin_space_tx(&state.pool, session.user_id, space_id).await?;
+    let (mut tx, me) = begin_space_write_tx(&state.pool, session.user_id, space_id).await?;
     require_permission(me.role, Permission::EditGraph)?;
 
     let goal = fetch_goal_dto(&mut tx, space_id, goal_id).await?;
-    let expected_ep = expected_scope_epoch(
+    ensure_writable_scope(
         &mut tx,
         space_id,
         me.current_space_epoch,
         goal.visibility,
         goal.circle_id,
+        req.key_epoch,
+        1,
     )
     .await?;
-    ensure_current_epoch(expected_ep, req.key_epoch)?;
     let payload_ct = decode_b64(&req.payload_ct_b64, "payload_ct_b64")?;
 
     lock_space_graph(&mut tx, space_id).await?;
@@ -299,7 +304,7 @@ pub async fn update_method(
     Path((space_id, method_id)): Path<(Uuid, Uuid)>,
     Json(req): Json<UpdateMethodRequest>,
 ) -> ApiResult<StatusCode> {
-    let (mut tx, me) = begin_space_tx(&state.pool, session.user_id, space_id).await?;
+    let (mut tx, me) = begin_space_write_tx(&state.pool, session.user_id, space_id).await?;
     require_permission(me.role, Permission::EditGraph)?;
 
     let row: Option<(Uuid, MethodStatus, i32)> = sqlx::query_as(
@@ -346,15 +351,16 @@ pub async fn update_method(
             ApiError::BadRequest("key_epoch required for payload update".to_string())
         })?;
         let goal = fetch_goal_dto(&mut tx, space_id, goal_id).await?;
-        let expected_ep = expected_scope_epoch(
+        ensure_writable_scope(
             &mut tx,
             space_id,
             me.current_space_epoch,
             goal.visibility,
             goal.circle_id,
+            ep,
+            1,
         )
         .await?;
-        ensure_current_epoch(expected_ep, ep)?;
         let ct = decode_b64(ct_b64, "payload_ct_b64")?;
         sqlx::query("UPDATE methods SET payload_ct = $1, key_epoch = $2 WHERE id = $3")
             .bind(&ct)
@@ -364,6 +370,8 @@ pub async fn update_method(
             .await?;
     }
 
+    // H10: one statement, so swapping capacity_min/max never trips the CHECK midway,
+    // and nullable fields can be cleared explicitly.
     let affected = sqlx::query(
         r#"
         UPDATE methods
@@ -371,6 +379,8 @@ pub async fn update_method(
             no_resource_needed = COALESCE($2, no_resource_needed),
             capacity_min = COALESCE($3, capacity_min),
             sort_order = COALESCE($4, sort_order),
+            estimated_minutes = CASE WHEN $8 THEN $9 ELSE estimated_minutes END,
+            capacity_max = CASE WHEN $10 THEN $11 ELSE capacity_max END,
             version = version + 1,
             updated_at = now()
         WHERE id = $5 AND space_id = $6 AND version = $7
@@ -383,27 +393,16 @@ pub async fn update_method(
     .bind(method_id)
     .bind(space_id)
     .bind(req.expected_version)
+    .bind(req.estimated_minutes.is_some())
+    .bind(req.estimated_minutes.flatten())
+    .bind(req.capacity_max.is_some())
+    .bind(req.capacity_max.flatten())
     .execute(&mut *tx)
     .await?
     .rows_affected();
 
     if affected == 0 {
         return Err(ApiError::version_conflict());
-    }
-
-    if let Some(est) = req.estimated_minutes {
-        sqlx::query("UPDATE methods SET estimated_minutes = $1 WHERE id = $2")
-            .bind(est)
-            .bind(method_id)
-            .execute(&mut *tx)
-            .await?;
-    }
-    if let Some(cmax) = req.capacity_max {
-        sqlx::query("UPDATE methods SET capacity_max = $1 WHERE id = $2")
-            .bind(cmax)
-            .bind(method_id)
-            .execute(&mut *tx)
-            .await?;
     }
 
     recompute_space_readiness(&mut tx, space_id).await?;
@@ -416,7 +415,7 @@ pub async fn soft_delete_method(
     session: AuthSession,
     Path((space_id, method_id)): Path<(Uuid, Uuid)>,
 ) -> ApiResult<StatusCode> {
-    let (mut tx, me) = begin_space_tx(&state.pool, session.user_id, space_id).await?;
+    let (mut tx, me) = begin_space_write_tx(&state.pool, session.user_id, space_id).await?;
     require_permission(me.role, Permission::EditGraph)?;
     lock_space_graph(&mut tx, space_id).await?;
     sqlx::query("SELECT set_config('app.include_deleted', 'true', true)")
@@ -439,24 +438,22 @@ pub async fn soft_delete_method(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// L9/H7: steward or the parent goal's creator; dependents removed in SQL.
 pub async fn shred_method(
     State(state): State<AppState>,
     session: AuthSession,
     Path((space_id, method_id)): Path<(Uuid, Uuid)>,
 ) -> ApiResult<StatusCode> {
-    let (mut tx, me) = begin_space_tx(&state.pool, session.user_id, space_id).await?;
-    if me.role != MemberRole::Steward {
-        require_permission(me.role, Permission::EditGraph)?;
-    }
-    lock_space_graph(&mut tx, space_id).await?;
-    sqlx::query("SELECT set_config('app.include_deleted', 'true', true)")
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query("DELETE FROM methods WHERE id = $1 AND space_id = $2")
-        .bind(method_id)
+    let (mut tx, me) = begin_space_write_tx(&state.pool, session.user_id, space_id).await?;
+    require_permission(me.role, Permission::EditGraph)?;
+    let deleted: bool = sqlx::query_scalar("SELECT syz_hard_delete_method($1, $2, false)")
         .bind(space_id)
-        .execute(&mut *tx)
+        .bind(method_id)
+        .fetch_one(&mut *tx)
         .await?;
+    if !deleted {
+        return Err(ApiError::NotFound("Method not found".to_string()));
+    }
     recompute_space_readiness(&mut tx, space_id).await?;
     tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
@@ -468,7 +465,7 @@ pub async fn link_resource(
     Path((space_id, method_id)): Path<(Uuid, Uuid)>,
     Json(req): Json<LinkResourceRequest>,
 ) -> ApiResult<StatusCode> {
-    let (mut tx, me) = begin_space_tx(&state.pool, session.user_id, space_id).await?;
+    let (mut tx, me) = begin_space_write_tx(&state.pool, session.user_id, space_id).await?;
     require_permission(me.role, Permission::EditGraph)?;
     lock_space_graph(&mut tx, space_id).await?;
 
@@ -531,18 +528,23 @@ pub async fn unlink_resource(
     session: AuthSession,
     Path((space_id, method_id, resource_id)): Path<(Uuid, Uuid, Uuid)>,
 ) -> ApiResult<StatusCode> {
-    let (mut tx, me) = begin_space_tx(&state.pool, session.user_id, space_id).await?;
+    let (mut tx, me) = begin_space_write_tx(&state.pool, session.user_id, space_id).await?;
     require_permission(me.role, Permission::EditGraph)?;
     lock_space_graph(&mut tx, space_id).await?;
 
-    sqlx::query(
+    let deleted = sqlx::query(
         "DELETE FROM method_resource_requirements WHERE space_id = $1 AND method_id = $2 AND resource_id = $3",
     )
     .bind(space_id)
     .bind(method_id)
     .bind(resource_id)
     .execute(&mut *tx)
-    .await?;
+    .await?
+    .rows_affected();
+    // L7
+    if deleted == 0 {
+        return Err(ApiError::NotFound("Link not found".to_string()));
+    }
 
     recompute_space_readiness(&mut tx, space_id).await?;
     tx.commit().await?;

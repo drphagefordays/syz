@@ -1,0 +1,11 @@
+# cargo-audit configuration (read from server/.cargo when CI runs `cargo audit` in server/).
+[advisories]
+# These two crates appear in Cargo.lock only because sqlx's optional MySQL and SQLite
+# drivers are referenced through weak dependency features: cargo records such optional
+# packages in the lockfile even when the feature is off. syz-server enables only the
+# Postgres driver, and `cargo tree -i <crate> --target all` is empty for both, so neither
+# is compiled. CI fails the audit job if either ever enters the build graph.
+ignore = [
+  "RUSTSEC-2023-0071", # rsa (Marvin timing attack) via sqlx-mysql
+  "RUSTSEC-2026-0459", # libsqlite3-sys (bundled SQLite CVE) via sqlx-sqlite
+]

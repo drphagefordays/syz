@@ -146,6 +146,8 @@ export function SpaceShell({
     wipeSpaceCache,
     lockVault,
     signOut,
+    keyWarnings,
+    dismissKeyWarning,
   } = useVault();
   const qc = useQueryClient();
 
@@ -1062,6 +1064,25 @@ export function SpaceShell({
           </div>
         )}
 
+        {keyWarnings
+          .filter((w) => w.spaceId === spaceId)
+          .map((w) => (
+            <div role="alert" key={w.id}>
+              <Card className="flex items-start justify-between gap-3 border-syz-magenta/60 text-xs text-syz-magentaInk">
+                <span>
+                  <strong>Key security warning:</strong> {w.message}
+                </span>
+                <button
+                  type="button"
+                  className="shrink-0 underline"
+                  onClick={() => dismissKeyWarning(w.id)}
+                >
+                  Dismiss
+                </button>
+              </Card>
+            </div>
+          ))}
+
         {needsAlias && keyring && (
           <Card className="space-y-3 border-syz-cyan/60">
             <h2 className="text-sm font-semibold">Choose your pseudonymous alias</h2>
@@ -1248,6 +1269,27 @@ export function SpaceShell({
                       return { id: r.id, payload_ct_b64: toBase64(enc.ciphertext) };
                     })
                   );
+                  // Trashed steps/resources of this goal must move to the new key too,
+                  // otherwise restoring them later would expose (or lose) their content.
+                  const trashed = (await api.trash.list(spaceId)).filter(
+                    (t) => t.entity_type !== "goal" && t.parent_goal_id === selectedGoal.id
+                  );
+                  for (const t of trashed) {
+                    const srcRing = requireScopeKeyring(
+                      t.payload_scope === "space" ? "space" : "circle",
+                      t.payload_scope === "space" ? null : t.payload_scope_id
+                    );
+                    const plain = await srcRing.decryptEpoch<unknown>(
+                      t.entity_type,
+                      t.id,
+                      t.key_epoch,
+                      fromBase64(t.payload_ct_b64)
+                    );
+                    const enc = await targetRing.encryptCurrent(t.entity_type, t.id, plain);
+                    const entry = { id: t.id, payload_ct_b64: toBase64(enc.ciphertext) };
+                    if (t.entity_type === "method") mEncs.push(entry);
+                    else rEncs.push(entry);
+                  }
                   await api.circles.changeGoalVisibility(spaceId, selectedGoal.id, {
                     visibility,
                     circle_id: circleId,
@@ -1255,6 +1297,8 @@ export function SpaceShell({
                     goal_payload_ct_b64: toBase64(gEnc.ciphertext),
                     methods: mEncs,
                     local_resources: rEncs,
+                    contribution_notes: [],
+                    expected_version: selectedGoal.version,
                   });
                   await refreshGraph();
                 })

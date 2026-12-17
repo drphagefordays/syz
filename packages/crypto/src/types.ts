@@ -25,7 +25,12 @@ export type SyzCryptoErrorCode =
   | "INVALID_RECOVERY_KEY"
   | "EXTRACTABLE_KEY_REJECTED"
   | "MISSING_EPOCH_KEY"
-  | "KEYRING_EMPTY";
+  | "KEYRING_EMPTY"
+  | "INVALID_INPUT"
+  | "WEAK_SECRET"
+  | "ENVELOPE_MISMATCH"
+  | "KEY_MISMATCH"
+  | "KEY_CONFLICT";
 
 export class SyzCryptoError extends Error {
   readonly code: SyzCryptoErrorCode;
@@ -43,6 +48,17 @@ export interface PayloadAadMeta {
   entityId: string;
   keyEpoch: number;
   cipherSuite?: CipherSuite;
+  /**
+   * Key scope the payload is sealed under (v2 AAD). Required to encrypt; ignored
+   * when opening a legacy v1 ciphertext.
+   */
+  scopeType?: ScopeType;
+  scopeId?: string;
+  /**
+   * Optional extra binding (v2 AAD), e.g. the target of a steward approval
+   * (`${actionType}:${targetId}`). Must be supplied identically to decrypt.
+   */
+  context?: string;
 }
 
 export interface ScopeKeyEnvelope {
@@ -53,9 +69,16 @@ export interface ScopeKeyEnvelope {
   cipherSuite: CipherSuite;
   recipientMembershipId: string;
   wrappedByMembershipId: string;
-  /** Binary: version(1) || ephPubLen(2 BE) || ephPubSpki || iv(12) || aesGcmCt */
+  /**
+   * Binary: version(1) || ephPubLen(2 BE) || ephPubSpki || iv(12) || aesGcmCt(48).
+   * version 2 (current) binds ephPub and recipientPub into the HKDF info;
+   * version 1 is accepted on read only.
+   */
   wrappedKey: Uint8Array;
-  /** ECDSA-P256-SHA256 signature over domain prefix + canonical header + wrappedKey */
+  /**
+   * ECDSA-P256-SHA256 signature in IEEE P1363 form (r || s, 64 bytes; WebCrypto's
+   * native encoding, not DER) over the domain-separated header and wrappedKey.
+   */
   signature: Uint8Array;
 }
 
@@ -67,6 +90,9 @@ export interface IdentityKeyPair {
 }
 
 export interface BackupSlotBlob {
-  /** Binary: version(1) || salt(32) || iv(12) || aesGcmCt */
+  /**
+   * v2: version(1)=2 || kdf(1) || iterations(4 BE) || salt(32) || iv(12) || aesGcmCt
+   * v1 (read-only): version(1)=1 || salt(32) || iv(12) || aesGcmCt
+   */
   bytes: Uint8Array;
 }

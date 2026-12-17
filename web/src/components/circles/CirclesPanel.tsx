@@ -2,6 +2,7 @@ import {
   encryptPayload,
   fromBase64,
   generateScopeKey,
+  rotateScopeEpoch,
   toBase64,
   wrapScopeKeyEnvelope,
   type ScopeKeyring,
@@ -13,6 +14,7 @@ import {
   ChevronUp,
   Lock,
   Plus,
+  RefreshCw,
   Sparkles,
   Trash2,
   UserMinus,
@@ -60,9 +62,12 @@ export function CirclesPanel({
   onKeysChanged: () => Promise<void>;
   onOpenGoal: (goalId: string) => void;
 }) {
-  const { identity, unwrapSpaceEnvelopesForSteward } = useVault();
+  const { identity, unwrapSpaceEnvelopesForSteward, checkMemberKeys } = useVault();
   const qc = useQueryClient();
   const isSteward = space.role === "steward";
+  // H-8: circles whose roster shrank since the last rotation (M-6: the server's
+  // rotation_required_since keeps this across reloads and for every steward).
+  const [rotationDueCircles, setRotationDueCircles] = useState<Set<string>>(new Set());
 
   const [name, setName] = useState("");
   const [mandate, setMandate] = useState("");
@@ -209,6 +214,8 @@ export function CirclesPanel({
         keyEpoch = 1;
         payloadCt = await encryptPayload(volatileCircleKey, payload, {
           spaceId: space.space_id,
+          scopeType: "circle",
+          scopeId: circleId,
           entityType: "circle",
           entityId: circleId,
           keyEpoch: 1,
@@ -281,6 +288,19 @@ export function CirclesPanel({
           "You do not hold key envelopes for this circle. Ask a current circle steward/member to add them."
         );
       }
+      // H-1: the member's keys must match this device's pins before we wrap for them.
+      const changed = await checkMemberKeys(space.space_id, [
+        {
+          membershipId,
+          encPubB64: member.identity_enc_pub_b64,
+          sigPubB64: member.identity_sig_pub_b64,
+        },
+      ]);
+      if (changed.length > 0) {
+        throw new Error(
+          "This member's keys changed since this device first saw them. Compare safety codes before adding them."
+        );
+      }
       const volatileKeys = await unwrapSpaceEnvelopesForSteward(circleEnvs);
       const envelopes = await Promise.all(
         volatileKeys.map(async (vk) => {
@@ -329,9 +349,77 @@ export function CirclesPanel({
       await api.circles.removeMember(space.space_id, circleId, membershipId);
       await qc.invalidateQueries({ queryKey: ["circles", space.space_id] });
       await loadCircleMembers(circleId);
-      setMsg("Removed member from circle.");
+      setRotationDueCircles((prev) => new Set(prev).add(circleId));
+      setMsg(
+        "Removed member from circle. Rotate the circle key so they cannot read anything written from now on."
+      );
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to remove member from circle");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  /** H-8: new circle epoch wrapped only for the circle's current (freshly fetched) roster. */
+  async function handleRotateCircleKey(circleId: string, currentEpoch: number) {
+    if (!identity || isOffline) return;
+    setError(null);
+    setMsg(null);
+    setBusy(true);
+    try {
+      const roster = await api.circles.listMembers(space.space_id, circleId);
+      if (roster.length === 0) throw new Error("This circle has no members to rotate for.");
+      const changed = await checkMemberKeys(
+        space.space_id,
+        roster.map((r) => ({
+          membershipId: r.membership_id,
+          encPubB64: r.identity_enc_pub_b64,
+          sigPubB64: r.identity_sig_pub_b64,
+        }))
+      );
+      if (changed.length > 0) {
+        throw new Error(
+          `Rotation stopped: ${changed.length} member key(s) changed since this device first saw them.`
+        );
+      }
+      const nextEpoch = currentEpoch + 1;
+      const { envelopes } = await rotateScopeEpoch({
+        spaceId: space.space_id,
+        scopeType: "circle",
+        scopeId: circleId,
+        nextEpoch,
+        recipients: roster.map((r) => ({
+          membershipId: r.membership_id,
+          encPubSpki: fromBase64(r.identity_enc_pub_b64),
+        })),
+        stewardMembershipId: space.membership_id,
+        stewardSigPriv: identity.sig.privateKey,
+      });
+      await api.keys.rotate(space.space_id, {
+        scope_type: "circle",
+        scope_id: circleId,
+        expected_current_epoch: currentEpoch,
+        envelopes: envelopes.map((env) => ({
+          scope_type: env.scopeType,
+          scope_id: env.scopeId,
+          key_epoch: env.keyEpoch,
+          cipher_suite: env.cipherSuite,
+          recipient_membership_id: env.recipientMembershipId,
+          wrapped_key_b64: toBase64(env.wrappedKey),
+          signature_b64: toBase64(env.signature),
+        })),
+      });
+      await onKeysChanged();
+      await qc.invalidateQueries({ queryKey: ["circles", space.space_id] });
+      await loadCircleMembers(circleId);
+      setRotationDueCircles((prev) => {
+        const next = new Set(prev);
+        next.delete(circleId);
+        return next;
+      });
+      setMsg(`Rotated circle key to epoch ${nextEpoch} for ${roster.length} member(s).`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Circle key rotation failed");
     } finally {
       setBusy(false);
     }
@@ -345,7 +433,8 @@ export function CirclesPanel({
       const { keyEpoch, ciphertext } = await keyring.encryptCurrent(
         "steward_approval",
         circleId,
-        { reason: "Shred circle requested" }
+        { reason: "Shred circle requested" },
+        `shred_circle:${space.membership_id}`
       );
       const res = await api.approvals.cast(space.space_id, {
         action_type: "shred_circle",
@@ -599,17 +688,31 @@ export function CirclesPanel({
                       <ChevronDown className="h-3.5 w-3.5" />
                     )}
                   </button>
-                  {isSteward && (
-                    <Button
-                      variant="ghost"
-                      className="px-2 py-1 text-xs text-syz-magenta"
-                      disabled={busy || isOffline}
-                      onClick={() => setConfirmShred({ id: c.id, name: displayName })}
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                      Shred
-                    </Button>
-                  )}
+                  <div className="flex items-center gap-1">
+                    {(isSteward || c.is_steward) && hasCircleKey && (
+                      <Button
+                        variant="ghost"
+                        className={`px-2 py-1 text-xs ${rotationDueCircles.has(c.id) || c.rotation_required_since ? "text-syz-amberInk" : ""}`}
+                        disabled={busy || isOffline}
+                        onClick={() => void handleRotateCircleKey(c.id, c.current_key_epoch)}
+                        aria-label={`Rotate key for ${displayName}`}
+                      >
+                        <RefreshCw className="h-3.5 w-3.5" />
+                        {rotationDueCircles.has(c.id) || c.rotation_required_since ? "Rotate key now" : "Rotate key"}
+                      </Button>
+                    )}
+                    {isSteward && (
+                      <Button
+                        variant="ghost"
+                        className="px-2 py-1 text-xs text-syz-magenta"
+                        disabled={busy || isOffline}
+                        onClick={() => setConfirmShred({ id: c.id, name: displayName })}
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                        Shred
+                      </Button>
+                    )}
+                  </div>
                 </div>
 
                 {isExpanded && (

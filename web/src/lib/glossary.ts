@@ -20,7 +20,7 @@ export const SYZ_GLOSSARY = {
 
   // Auth & Vault
   passphrase:
-    "Optional local password (12+ chars) that wraps your encryption key for fast unlocking after a page refresh, 15-minute idle lock, or on browsers without Passkey PRF.",
+    "Optional fallback password (12+ characters) that also wraps your encryption key, for browsers whose Passkey cannot unlock the vault (no PRF support). A Passkey or your 256-bit recovery key is stronger: a passphrase is only as strong as what you type, so use a long, unique one.",
   recoveryKey:
     "Your only fallback if you lose your Passkey device. Syz stores no email or password and cannot reset your encryption key.",
   safetyCode:
