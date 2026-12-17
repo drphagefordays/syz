@@ -142,7 +142,9 @@ export function SpacesHome({
               return;
             }
             try {
-              const { keyring } = await loadSpaceKeyring(s.space_id);
+              const { keyring } = await loadSpaceKeyring(s.space_id, false, {
+                membershipId: s.membership_id,
+              });
               if (!keyring.hasEpoch(s.key_epoch)) {
                 nextNames[s.space_id] = { name: "(Missing epoch key)", description: "" };
                 return;
@@ -184,12 +186,26 @@ export function SpacesHome({
       const payloadCt = await encryptPayload(
         volatileSpaceKey,
         { name: spaceName.trim(), description: spaceDesc.trim() },
-        { spaceId, entityType: "space", entityId: spaceId, keyEpoch: 1 }
+        {
+          spaceId,
+          scopeType: "space",
+          scopeId: spaceId,
+          entityType: "space",
+          entityId: spaceId,
+          keyEpoch: 1,
+        }
       );
       const aliasCt = await encryptPayload(
         volatileSpaceKey,
         { display_alias: alias.trim() || "Steward" },
-        { spaceId, entityType: "membership_alias", entityId: membershipId, keyEpoch: 1 }
+        {
+          spaceId,
+          scopeType: "space",
+          scopeId: spaceId,
+          entityType: "membership_alias",
+          entityId: membershipId,
+          keyEpoch: 1,
+        }
       );
       const founderEnv = await wrapScopeKeyEnvelope({
         scopeKey: volatileSpaceKey,

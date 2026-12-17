@@ -52,7 +52,7 @@ export class IndexedDbKeyCache implements KeyCacheStore {
 
   private getDb(): Promise<IDBPDatabase<SyzCacheSchema>> {
     if (!this.dbPromise) {
-      this.dbPromise = openDB<SyzCacheSchema>(this.dbName, 1, {
+      const opening = openDB<SyzCacheSchema>(this.dbName, 1, {
         upgrade(db) {
           if (!db.objectStoreNames.contains("device_keks")) {
             db.createObjectStore("device_keks", { keyPath: "id" });
@@ -62,9 +62,28 @@ export class IndexedDbKeyCache implements KeyCacheStore {
             store.createIndex("by_space", "spaceId");
           }
         },
+        // Another tab upgrading/deleting the DB, or the browser closing it, must not
+        // leave us holding a dead handle forever.
+        blocking: () => this.close(),
+        terminated: () => {
+          this.dbPromise = null;
+        },
       });
+      // A failed open (private mode, quota, blocked) must not poison every later call.
+      const guarded: Promise<IDBPDatabase<SyzCacheSchema>> = opening.catch((err: unknown) => {
+        if (this.dbPromise === guarded) this.dbPromise = null;
+        throw err;
+      });
+      this.dbPromise = guarded;
     }
     return this.dbPromise;
+  }
+
+  /** Closes the connection; the next call reopens it. */
+  close(): void {
+    const pending = this.dbPromise;
+    this.dbPromise = null;
+    void pending?.then((db) => db.close()).catch(() => undefined);
   }
 
   async putDeviceKek(id: string, key: CryptoKey): Promise<void> {

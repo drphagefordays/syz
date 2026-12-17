@@ -58,9 +58,12 @@ export function MembersPanel({
   onSpaceDeleted: () => void;
   onRecoveryKeyExported?: () => void;
 }) {
-  const { identity, unwrapSpaceEnvelopesForSteward } = useVault();
+  const { identity, unwrapSpaceEnvelopesForSteward, checkMemberKeys } = useVault();
   const qc = useQueryClient();
   const isSteward = space.role === "steward";
+  // H-8: after removing an active member the old epoch key is still in their hands;
+  // keep a rotation prompt up until the steward rotates.
+  const [rotationDue, setRotationDue] = useState(false);
 
   const [inviteLabel, setInviteLabel] = useState("");
   const [inviteRole, setInviteRole] = useState<MemberRole>("member");
@@ -183,12 +186,23 @@ export function MembersPanel({
         setInviteLabels(nextLabels);
         setMutualCodes(nextCodes);
       }
+      // C-1/H-1: pin active members' keys on first sight; changes raise a warning banner.
+      await checkMemberKeys(
+        space.space_id,
+        members
+          .filter((m) => m.status === "active")
+          .map((m) => ({
+            membershipId: m.id,
+            encPubB64: m.identity_enc_pub_b64,
+            sigPubB64: m.identity_sig_pub_b64,
+          }))
+      ).catch(() => undefined);
     })();
 
     return () => {
       cancelled = true;
     };
-  }, [membersQuery.data, identity, keyring, space.space_id]);
+  }, [membersQuery.data, identity, keyring, space.space_id, checkMemberKeys]);
 
   useEffect(() => {
     const invites = invitesQuery.data;
@@ -275,6 +289,23 @@ export function MembersPanel({
       );
       const onlyCurrent = Boolean(historyFromTodayById[membershipId]);
       const epochsToWrap = onlyCurrent ? [keyring.currentEpoch] : undefined;
+      const pending = membersQuery.data?.find((m) => m.id === membershipId);
+      if (pending) {
+        // H-1: pin the joiner's keys at approval (after the safety-code comparison) so a
+        // later server-side key swap is detected on every future wrap.
+        const changed = await checkMemberKeys(space.space_id, [
+          {
+            membershipId,
+            encPubB64: pending.identity_enc_pub_b64,
+            sigPubB64: pending.identity_sig_pub_b64,
+          },
+        ]);
+        if (changed.length > 0 || pending.identity_enc_pub_b64 !== encPubB64) {
+          throw new Error(
+            "This member's keys changed since this device first saw them. Compare safety codes again before approving."
+          );
+        }
+      }
       const volatileKeys = await unwrapSpaceEnvelopesForSteward(spaceEnvs, epochsToWrap);
       const recipientPub = fromBase64(encPubB64);
 
@@ -346,7 +377,8 @@ export function MembersPanel({
           const { keyEpoch, ciphertext } = await keyring.encryptCurrent(
             "steward_approval",
             membershipId,
-            { reason: "Promote to steward" }
+            { reason: "Promote to steward" },
+            `promote_steward:${space.membership_id}`
           );
           const res = await api.approvals.cast(space.space_id, {
             action_type: "promote_steward",
@@ -383,7 +415,8 @@ export function MembersPanel({
       const { keyEpoch, ciphertext } = await keyring.encryptCurrent(
         "steward_approval",
         membershipId,
-        { reason: `Demote steward to ${nextRole}` }
+        { reason: `Demote steward to ${nextRole}` },
+        `demote_steward:${space.membership_id}`
       );
       const res = await api.approvals.cast(space.space_id, {
         action_type: "demote_steward",
@@ -409,17 +442,33 @@ export function MembersPanel({
   }
 
   async function handleRotateEpoch() {
-    if (!identity || !membersQuery.data || isOffline) return;
+    if (!identity || isOffline) return;
     setError(null);
     setStatusMsg(null);
     setBusy(true);
     try {
-      const activeRecipients = membersQuery.data
-        .filter((m) => m.status === "active")
-        .map((m) => ({
+      // H-8: never rotate from a cached roster: a member revoked moments ago in another
+      // tab must not receive the new key.
+      const freshMembers = await api.memberships.list(space.space_id);
+      const active = freshMembers.filter((m) => m.status === "active");
+      // H-1: every recipient key must match this device's pins.
+      const changed = await checkMemberKeys(
+        space.space_id,
+        active.map((m) => ({
           membershipId: m.id,
-          encPubSpki: fromBase64(m.identity_enc_pub_b64),
-        }));
+          encPubB64: m.identity_enc_pub_b64,
+          sigPubB64: m.identity_sig_pub_b64,
+        }))
+      );
+      if (changed.length > 0) {
+        throw new Error(
+          `Rotation stopped: ${changed.length} member key(s) changed since this device first saw them. Compare safety codes with those members first.`
+        );
+      }
+      const activeRecipients = active.map((m) => ({
+        membershipId: m.id,
+        encPubSpki: fromBase64(m.identity_enc_pub_b64),
+      }));
       const nextEpoch = keyring.currentEpoch + 1;
       const { envelopes } = await rotateScopeEpoch({
         spaceId: space.space_id,
@@ -446,6 +495,8 @@ export function MembersPanel({
         })),
       });
       await onKeysRotated();
+      setRotationDue(false);
+      await qc.invalidateQueries({ queryKey: ["memberships", space.space_id] });
       setStatusMsg(
         `Rotated Space Key to epoch ${nextEpoch} for ${activeRecipients.length} active member(s).`
       );
@@ -519,7 +570,8 @@ export function MembersPanel({
         const { keyEpoch, ciphertext } = await keyring.encryptCurrent(
           "steward_approval",
           membershipId,
-          { reason: "Steward removal requested" }
+          { reason: "Steward removal requested" },
+          `remove_steward:${space.membership_id}`
         );
         const res = await api.approvals.cast(space.space_id, {
           action_type: "remove_steward",
@@ -527,6 +579,7 @@ export function MembersPanel({
           key_epoch: keyEpoch,
           reason_ct_b64: toBase64(ciphertext),
         });
+        if (res.executed) setRotationDue(true);
         setStatusMsg(
           res.executed
             ? "Steward removed (quorum met). Rotate the Space Key epoch now."
@@ -534,6 +587,7 @@ export function MembersPanel({
         );
       } else {
         const res = await api.memberships.revoke(space.space_id, membershipId);
+        if (status === "active") setRotationDue(true);
         const orphanNote =
           res.orphaned_paramount_objections > 0
             ? ` Warning: ${res.orphaned_paramount_objections} open paramount objection(s) were held by this member.`
@@ -590,7 +644,8 @@ export function MembersPanel({
       const { keyEpoch, ciphertext } = await keyring.encryptCurrent(
         "steward_approval",
         space.space_id,
-        { reason: deleteReason.trim() || "Space deletion requested" }
+        { reason: deleteReason.trim() || "Space deletion requested" },
+        `delete_space:${space.membership_id}`
       );
       const res = await api.approvals.cast(space.space_id, {
         action_type: "delete_space",
@@ -653,6 +708,21 @@ export function MembersPanel({
           className="rounded-lg border border-syz-emerald/50 bg-syz-emerald/10 px-4 py-2.5 text-xs text-syz-emeraldInk"
         >
           {statusMsg}
+        </div>
+      )}
+      {isSteward && rotationDue && (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-syz-amber/60 bg-syz-amber/10 px-4 py-2.5 text-xs text-syz-amberInk"
+        >
+          <span>
+            A member was removed but still holds the current Space Key. Rotate now so they cannot
+            read anything written from here on.
+          </span>
+          <Button variant="secondary" disabled={busy || isOffline} onClick={handleRotateEpoch}>
+            <RefreshCw className="h-4 w-4" />
+            Rotate now
+          </Button>
         </div>
       )}
 

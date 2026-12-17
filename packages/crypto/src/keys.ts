@@ -1,13 +1,44 @@
-import { fromBase64, getSubtle, randomBytes, toArrayBuffer, toBase64, utf8Decode, utf8Encode } from "./encoding.ts";
+import {
+  constantTimeEqual,
+  decodeFields,
+  encodeFields,
+  fromBase64,
+  getSubtle,
+  randomBytes,
+  toArrayBuffer,
+  utf8Decode,
+  utf8Encode,
+  wipeBytes,
+} from "./encoding.ts";
 import { padPayload, unpadPayload } from "./padding.ts";
 import { CIPHER_SUITE_V1, type IdentityKeyPair, SyzCryptoError } from "./types.ts";
 
 const RECOVERY_KEY_RAW_BYTES = 32;
 const RECOVERY_CHECKSUM_BYTES = 3; // 32 + 3 = 35 bytes = 280 bits = 56 Crockford base32 chars
-const BACKUP_VERSION = 1;
+/** Legacy backup (read-only): JSON payload, `|` AAD, PBKDF2 310k, no user binding. */
+const BACKUP_V1 = 1;
+/** Current backup: self-describing KDF header, user-bound framed AAD, binary payload. */
+const BACKUP_V2 = 2;
+const KDF_HKDF_SHA256 = 1;
+const KDF_PBKDF2_SHA256 = 2;
 const SALT_BYTES = 32;
 const IV_BYTES = 12;
-const DEFAULT_PBKDF2_ITERATIONS = 310_000;
+const TAG_LENGTH_BITS = 128;
+const V2_HEADER_BYTES = 1 + 1 + 4 + SALT_BYTES;
+const LEGACY_PBKDF2_ITERATIONS = 310_000;
+/**
+ * PBKDF2-HMAC-SHA256 work factor for new passphrase backups. OWASP's Password
+ * Storage Cheat Sheet (2023 revision) recommends 600,000 iterations for this PRF.
+ */
+export const PBKDF2_ITERATIONS = 600_000;
+/** Bounds accepted when reading a v2 header (stops a hostile blob forcing a DoS-sized loop). */
+const MIN_PBKDF2_ITERATIONS = 100_000;
+const MAX_PBKDF2_ITERATIONS = 10_000_000;
+/** Minimum passphrase length in Unicode code points after NFC normalization. */
+export const MIN_PASSPHRASE_CHARS = 12;
+/** HKDF input keying material must carry at least 256 bits (PRF output, recovery key). */
+const MIN_IKM_BYTES = 32;
+const MIN_SALT_BYTES = 16;
 
 const CROCKFORD_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
@@ -146,6 +177,18 @@ export async function deriveKekFromHkdf(
   salt: Uint8Array,
   info: string
 ): Promise<CryptoKey> {
+  if (!(ikm instanceof Uint8Array) || ikm.byteLength < MIN_IKM_BYTES) {
+    throw new SyzCryptoError(
+      "WEAK_SECRET",
+      `HKDF input keying material must be at least ${MIN_IKM_BYTES} bytes`
+    );
+  }
+  if (!(salt instanceof Uint8Array) || salt.byteLength < MIN_SALT_BYTES) {
+    throw new SyzCryptoError("INVALID_INPUT", `HKDF salt must be at least ${MIN_SALT_BYTES} bytes`);
+  }
+  if (!info) {
+    throw new SyzCryptoError("INVALID_INPUT", "HKDF info label must not be empty");
+  }
   const subtle = getSubtle();
   const baseKey = await subtle.importKey("raw", toArrayBuffer(ikm), "HKDF", false, [
     "deriveKey",
@@ -178,30 +221,39 @@ export async function deriveKekFromRecoveryKey(
   return deriveKekFromHkdf(recoveryRaw, salt, "syz-v1-recovery-kek");
 }
 
-/**
- * Low-RAM-safe passphrase KDF fallback for older devices lacking WebAuthn PRF.
- * Uses PBKDF2-SHA256 so budget mobile browsers cannot OOM.
- */
-export async function deriveKekFromPassphrase(
-  passphrase: string,
+/** NFC-normalizes a passphrase so the same visible text always yields the same key. */
+export function normalizePassphrase(passphrase: string): string {
+  return passphrase.normalize("NFC");
+}
+
+/** Throws WEAK_SECRET unless the NFC-normalized passphrase has >= 12 code points. */
+export function assertPassphraseStrength(passphrase: string): void {
+  const chars = Array.from(normalizePassphrase(passphrase)).length;
+  if (chars < MIN_PASSPHRASE_CHARS) {
+    throw new SyzCryptoError(
+      "WEAK_SECRET",
+      `Passphrase must be at least ${MIN_PASSPHRASE_CHARS} characters`
+    );
+  }
+}
+
+async function pbkdf2Kek(
+  secretBytes: Uint8Array,
   salt: Uint8Array,
-  iterations = DEFAULT_PBKDF2_ITERATIONS
+  iterations: number
 ): Promise<CryptoKey> {
+  if (!Number.isSafeInteger(iterations) || iterations < MIN_PBKDF2_ITERATIONS || iterations > MAX_PBKDF2_ITERATIONS) {
+    throw new SyzCryptoError("INVALID_INPUT", `PBKDF2 iteration count out of range: ${iterations}`);
+  }
+  if (salt.byteLength < MIN_SALT_BYTES) {
+    throw new SyzCryptoError("INVALID_INPUT", `PBKDF2 salt must be at least ${MIN_SALT_BYTES} bytes`);
+  }
   const subtle = getSubtle();
-  const baseKey = await subtle.importKey(
-    "raw",
-    toArrayBuffer(utf8Encode(passphrase)),
-    "PBKDF2",
-    false,
-    ["deriveKey"]
-  );
+  const baseKey = await subtle.importKey("raw", toArrayBuffer(secretBytes), "PBKDF2", false, [
+    "deriveKey",
+  ]);
   return subtle.deriveKey(
-    {
-      name: "PBKDF2",
-      hash: "SHA-256",
-      salt: toArrayBuffer(salt),
-      iterations,
-    },
+    { name: "PBKDF2", hash: "SHA-256", salt: toArrayBuffer(salt), iterations },
     baseKey,
     { name: "AES-GCM", length: 256 },
     false,
@@ -209,9 +261,29 @@ export async function deriveKekFromPassphrase(
   );
 }
 
+/**
+ * Passphrase KDF fallback for devices lacking WebAuthn PRF. PBKDF2-SHA256 (not a
+ * memory-hard KDF) so budget mobile browsers cannot OOM; see PBKDF2_ITERATIONS.
+ * The passphrase is NFC-normalized first.
+ */
+export async function deriveKekFromPassphrase(
+  passphrase: string,
+  salt: Uint8Array,
+  iterations = PBKDF2_ITERATIONS
+): Promise<CryptoKey> {
+  const bytes = utf8Encode(normalizePassphrase(passphrase));
+  try {
+    return await pbkdf2Kek(bytes, salt, iterations);
+  } finally {
+    bytes.fill(0);
+  }
+}
+
 export type BackupContext = "prf" | "recovery" | "passphrase";
 
-interface SerializedIdentity {
+const BACKUP_CONTEXTS: readonly BackupContext[] = ["prf", "recovery", "passphrase"];
+
+interface SerializedIdentityV1 {
   v: 1;
   cipherSuite: typeof CIPHER_SUITE_V1;
   encPrivPkcs8: string;
@@ -220,76 +292,134 @@ interface SerializedIdentity {
   sigPubSpki: string;
 }
 
+export interface ExportIdentityBackupOptions {
+  /** Server user id the backup belongs to; bound into the AAD so blobs cannot be swapped between accounts. */
+  userId: string;
+}
+
+export interface ImportIdentityBackupOptions {
+  /** Required for v2 backups (must equal the id used at export). */
+  userId?: string;
+  /** If given, the restored public keys must match these exactly (constant-time compare). */
+  expectedEncPubSpki?: Uint8Array;
+  expectedSigPubSpki?: Uint8Array;
+}
+
+function assertContext(context: BackupContext): void {
+  if (!BACKUP_CONTEXTS.includes(context)) {
+    throw new SyzCryptoError("INVALID_INPUT", `Unknown backup context: ${String(context)}`);
+  }
+}
+
+function backupAadV2(context: BackupContext, userId: string, header: Uint8Array): Uint8Array {
+  return encodeFields(["syz-v2-id-backup", context, CIPHER_SUITE_V1, userId, header]);
+}
+
 /**
  * Exports an extractable IdentityKeyPair (generated during signup) into an
- * authenticated, 256-byte padded backup blob. After producing backups, callers
- * should drop the extractable instance and call importIdentityBackup to hold
- * non-extractable keys in memory.
+ * authenticated, 256-byte padded v2 backup blob bound to `userId`. After producing
+ * backups, callers should drop the extractable instance and hold only the
+ * non-extractable keys from importIdentityBackup.
  */
 export async function exportIdentityBackup(
   identity: IdentityKeyPair,
   secret: Uint8Array | string,
-  context: BackupContext
+  context: BackupContext,
+  options: ExportIdentityBackupOptions
 ): Promise<Uint8Array> {
+  assertContext(context);
+  if (!options?.userId) {
+    throw new SyzCryptoError("INVALID_INPUT", "Identity backups must be bound to a user id");
+  }
   const subtle = getSubtle();
-  const encPriv = new Uint8Array(await subtle.exportKey("pkcs8", identity.enc.privateKey));
-  const sigPriv = new Uint8Array(await subtle.exportKey("pkcs8", identity.sig.privateKey));
-
-  const payload: SerializedIdentity = {
-    v: 1,
-    cipherSuite: CIPHER_SUITE_V1,
-    encPrivPkcs8: toBase64(encPriv),
-    encPubSpki: toBase64(identity.encPubSpki),
-    sigPrivPkcs8: toBase64(sigPriv),
-    sigPubSpki: toBase64(identity.sigPubSpki),
-  };
-
   const salt = randomBytes(SALT_BYTES);
   const iv = randomBytes(IV_BYTES);
-  const kek = await deriveBackupKek(secret, salt, context);
-  const padded = padPayload(utf8Encode(JSON.stringify(payload)));
-  const aad = utf8Encode(`syz-v1-id-backup|${context}|${CIPHER_SUITE_V1}`);
 
-  const ct = new Uint8Array(
-    await subtle.encrypt(
-      { name: "AES-GCM", iv: toArrayBuffer(iv), additionalData: toArrayBuffer(aad) },
-      kek,
-      toArrayBuffer(padded)
-    )
-  );
+  const header = new Uint8Array(V2_HEADER_BYTES);
+  header[0] = BACKUP_V2;
+  let kek: CryptoKey;
+  if (context === "passphrase") {
+    if (typeof secret !== "string") {
+      throw new SyzCryptoError("INVALID_INPUT", "Passphrase backup requires a string secret");
+    }
+    assertPassphraseStrength(secret);
+    header[1] = KDF_PBKDF2_SHA256;
+    new DataView(header.buffer).setUint32(2, PBKDF2_ITERATIONS, false);
+    kek = await deriveKekFromPassphrase(secret, salt, PBKDF2_ITERATIONS);
+  } else {
+    if (!(secret instanceof Uint8Array)) {
+      throw new SyzCryptoError("INVALID_INPUT", `${context} backup requires a Uint8Array secret`);
+    }
+    header[1] = KDF_HKDF_SHA256;
+    kek = await deriveKekFromHkdf(secret, salt, `syz-v2-${context}-kek`);
+  }
+  header.set(salt, 6);
 
-  const out = new Uint8Array(1 + SALT_BYTES + IV_BYTES + ct.byteLength);
-  out[0] = BACKUP_VERSION;
-  out.set(salt, 1);
-  out.set(iv, 1 + SALT_BYTES);
-  out.set(ct, 1 + SALT_BYTES + IV_BYTES);
-  return out;
+  const encPriv = new Uint8Array(await subtle.exportKey("pkcs8", identity.enc.privateKey));
+  const sigPriv = new Uint8Array(await subtle.exportKey("pkcs8", identity.sig.privateKey));
+  // Binary framing keeps private key bytes in wipeable buffers (never JS strings).
+  const framed = encodeFields([
+    CIPHER_SUITE_V1,
+    encPriv,
+    identity.encPubSpki,
+    sigPriv,
+    identity.sigPubSpki,
+  ]);
+  const padded = padPayload(framed);
+  try {
+    const ct = new Uint8Array(
+      await subtle.encrypt(
+        {
+          name: "AES-GCM",
+          iv: toArrayBuffer(iv),
+          additionalData: toArrayBuffer(backupAadV2(context, options.userId, header)),
+          tagLength: TAG_LENGTH_BITS,
+        },
+        kek,
+        toArrayBuffer(padded)
+      )
+    );
+    const out = new Uint8Array(V2_HEADER_BYTES + IV_BYTES + ct.byteLength);
+    out.set(header, 0);
+    out.set(iv, V2_HEADER_BYTES);
+    out.set(ct, V2_HEADER_BYTES + IV_BYTES);
+    return out;
+  } finally {
+    wipeBytes(encPriv, sigPriv, framed, padded);
+  }
 }
 
-/**
- * Restores an IdentityKeyPair from an encrypted backup blob.
- * Private keys are ALWAYS re-imported with extractable = false.
- */
-export async function importIdentityBackup(
-  blob: Uint8Array,
-  secret: Uint8Array | string,
-  context: BackupContext
-): Promise<IdentityKeyPair> {
-  if (blob.byteLength < 1 + SALT_BYTES + IV_BYTES + 16 || blob[0] !== BACKUP_VERSION) {
-    throw new SyzCryptoError("INVALID_FORMAT", "Unsupported or truncated identity backup");
+/** Reads the backup header without decrypting (for UI hints such as "legacy backup"). */
+export function describeIdentityBackup(
+  blob: Uint8Array
+): { version: 1 | 2; kdf: "hkdf" | "pbkdf2"; iterations: number | null } {
+  if (blob[0] === BACKUP_V1) {
+    return { version: 1, kdf: "hkdf", iterations: null };
   }
-  const salt = blob.subarray(1, 1 + SALT_BYTES);
-  const iv = blob.subarray(1 + SALT_BYTES, 1 + SALT_BYTES + IV_BYTES);
-  const ct = blob.subarray(1 + SALT_BYTES + IV_BYTES);
-  const kek = await deriveBackupKek(secret, salt, context);
-  const aad = utf8Encode(`syz-v1-id-backup|${context}|${CIPHER_SUITE_V1}`);
+  if (blob[0] === BACKUP_V2 && blob.byteLength >= V2_HEADER_BYTES) {
+    const iterations = new DataView(blob.buffer, blob.byteOffset + 2, 4).getUint32(0, false);
+    return blob[1] === KDF_PBKDF2_SHA256
+      ? { version: 2, kdf: "pbkdf2", iterations }
+      : { version: 2, kdf: "hkdf", iterations: null };
+  }
+  throw new SyzCryptoError("INVALID_FORMAT", "Unsupported identity backup version");
+}
 
-  const subtle = getSubtle();
-  let padded: Uint8Array;
+async function decryptOrThrow(
+  kek: CryptoKey,
+  iv: Uint8Array,
+  aad: Uint8Array,
+  ct: Uint8Array
+): Promise<Uint8Array> {
   try {
-    padded = new Uint8Array(
-      await subtle.decrypt(
-        { name: "AES-GCM", iv: toArrayBuffer(iv), additionalData: toArrayBuffer(aad) },
+    return new Uint8Array(
+      await getSubtle().decrypt(
+        {
+          name: "AES-GCM",
+          iv: toArrayBuffer(iv),
+          additionalData: toArrayBuffer(aad),
+          tagLength: TAG_LENGTH_BITS,
+        },
         kek,
         toArrayBuffer(ct)
       )
@@ -299,73 +429,188 @@ export async function importIdentityBackup(
       cause,
     });
   }
-
-  const parsed = JSON.parse(utf8Decode(unpadPayload(padded))) as SerializedIdentity;
-  if (parsed.v !== 1 || parsed.cipherSuite !== CIPHER_SUITE_V1) {
-    throw new SyzCryptoError("UNSUPPORTED_CIPHER_SUITE", "Unsupported identity cipher suite");
-  }
-
-  const encPrivBytes = fromBase64(parsed.encPrivPkcs8);
-  const encPubSpki = fromBase64(parsed.encPubSpki);
-  const sigPrivBytes = fromBase64(parsed.sigPrivPkcs8);
-  const sigPubSpki = fromBase64(parsed.sigPubSpki);
-
-  const [encPriv, encPub, sigPriv, sigPub] = await Promise.all([
-    subtle.importKey(
-      "pkcs8",
-      toArrayBuffer(encPrivBytes),
-      { name: "ECDH", namedCurve: "P-256" },
-      false,
-      ["deriveBits"]
-    ),
-    subtle.importKey(
-      "spki",
-      toArrayBuffer(encPubSpki),
-      { name: "ECDH", namedCurve: "P-256" },
-      true,
-      []
-    ),
-    subtle.importKey(
-      "pkcs8",
-      toArrayBuffer(sigPrivBytes),
-      { name: "ECDSA", namedCurve: "P-256" },
-      false,
-      ["sign"]
-    ),
-    subtle.importKey(
-      "spki",
-      toArrayBuffer(sigPubSpki),
-      { name: "ECDSA", namedCurve: "P-256" },
-      true,
-      ["verify"]
-    ),
-  ]);
-
-  return {
-    enc: { privateKey: encPriv, publicKey: encPub },
-    sig: { privateKey: sigPriv, publicKey: sigPub },
-    encPubSpki,
-    sigPubSpki,
-  };
 }
 
-async function deriveBackupKek(
+/**
+ * Restores an IdentityKeyPair from an encrypted backup blob (v2, or legacy v1).
+ * Private keys are ALWAYS re-imported with extractable = false, the key pairs are
+ * checked for consistency, and (when given) the public keys must equal the
+ * account's registered keys.
+ */
+export async function importIdentityBackup(
+  blob: Uint8Array,
   secret: Uint8Array | string,
-  salt: Uint8Array,
-  context: BackupContext
-): Promise<CryptoKey> {
-  if (context === "passphrase") {
-    if (typeof secret !== "string") {
-      throw new SyzCryptoError("INVALID_FORMAT", "Passphrase backup requires string secret");
+  context: BackupContext,
+  options: ImportIdentityBackupOptions = {}
+): Promise<IdentityKeyPair> {
+  assertContext(context);
+  let encPrivBytes: Uint8Array;
+  let encPubSpki: Uint8Array;
+  let sigPrivBytes: Uint8Array;
+  let sigPubSpki: Uint8Array;
+  const toWipe: Uint8Array[] = [];
+
+  try {
+    if (blob[0] === BACKUP_V2) {
+      if (blob.byteLength < V2_HEADER_BYTES + IV_BYTES + 16) {
+        throw new SyzCryptoError("INVALID_FORMAT", "Truncated identity backup");
+      }
+      if (!options.userId) {
+        throw new SyzCryptoError("INVALID_INPUT", "v2 identity backups require the account user id");
+      }
+      const header = blob.subarray(0, V2_HEADER_BYTES);
+      const kdf = header[1];
+      const iterations = new DataView(blob.buffer, blob.byteOffset + 2, 4).getUint32(0, false);
+      const salt = blob.subarray(6, V2_HEADER_BYTES);
+      const iv = blob.subarray(V2_HEADER_BYTES, V2_HEADER_BYTES + IV_BYTES);
+      const ct = blob.subarray(V2_HEADER_BYTES + IV_BYTES);
+      let kek: CryptoKey;
+      if (context === "passphrase") {
+        if (typeof secret !== "string" || kdf !== KDF_PBKDF2_SHA256) {
+          throw new SyzCryptoError("INVALID_INPUT", "Passphrase backup requires a string secret and PBKDF2 header");
+        }
+        kek = await deriveKekFromPassphrase(secret, salt, iterations);
+      } else {
+        if (!(secret instanceof Uint8Array) || kdf !== KDF_HKDF_SHA256) {
+          throw new SyzCryptoError("INVALID_INPUT", `${context} backup requires a Uint8Array secret and HKDF header`);
+        }
+        kek = await deriveKekFromHkdf(secret, salt, `syz-v2-${context}-kek`);
+      }
+      const padded = await decryptOrThrow(kek, iv, backupAadV2(context, options.userId, header), ct);
+      toWipe.push(padded);
+      const framed = unpadPayload(padded);
+      toWipe.push(framed);
+      let fields: Uint8Array[];
+      try {
+        fields = decodeFields(framed, 5);
+      } catch (cause) {
+        throw new SyzCryptoError("INVALID_FORMAT", "Malformed identity backup payload", { cause });
+      }
+      if (utf8Decode(fields[0]!) !== CIPHER_SUITE_V1) {
+        throw new SyzCryptoError("UNSUPPORTED_CIPHER_SUITE", "Unsupported identity cipher suite");
+      }
+      encPrivBytes = fields[1]!;
+      encPubSpki = fields[2]!.slice();
+      sigPrivBytes = fields[3]!;
+      sigPubSpki = fields[4]!.slice();
+    } else if (blob[0] === BACKUP_V1) {
+      if (blob.byteLength < 1 + SALT_BYTES + IV_BYTES + 16) {
+        throw new SyzCryptoError("INVALID_FORMAT", "Truncated identity backup");
+      }
+      const salt = blob.subarray(1, 1 + SALT_BYTES);
+      const iv = blob.subarray(1 + SALT_BYTES, 1 + SALT_BYTES + IV_BYTES);
+      const ct = blob.subarray(1 + SALT_BYTES + IV_BYTES);
+      let kek: CryptoKey;
+      if (context === "passphrase") {
+        if (typeof secret !== "string") {
+          throw new SyzCryptoError("INVALID_INPUT", "Passphrase backup requires a string secret");
+        }
+        // v1 used the raw (non-normalized) UTF-8 bytes; keep that for compatibility.
+        const raw = utf8Encode(secret);
+        try {
+          kek = await pbkdf2Kek(raw, salt, LEGACY_PBKDF2_ITERATIONS);
+        } finally {
+          raw.fill(0);
+        }
+      } else if (secret instanceof Uint8Array) {
+        kek =
+          context === "prf"
+            ? await deriveKekFromPrf(secret, salt)
+            : await deriveKekFromRecoveryKey(secret, salt);
+      } else {
+        throw new SyzCryptoError("INVALID_INPUT", `${context} backup requires a Uint8Array secret`);
+      }
+      const aad = utf8Encode(`syz-v1-id-backup|${context}|${CIPHER_SUITE_V1}`);
+      const padded = await decryptOrThrow(kek, iv, aad, ct);
+      toWipe.push(padded);
+      const parsed = JSON.parse(utf8Decode(unpadPayload(padded))) as SerializedIdentityV1;
+      if (parsed.v !== 1 || parsed.cipherSuite !== CIPHER_SUITE_V1) {
+        throw new SyzCryptoError("UNSUPPORTED_CIPHER_SUITE", "Unsupported identity cipher suite");
+      }
+      encPrivBytes = fromBase64(parsed.encPrivPkcs8);
+      encPubSpki = fromBase64(parsed.encPubSpki);
+      sigPrivBytes = fromBase64(parsed.sigPrivPkcs8);
+      sigPubSpki = fromBase64(parsed.sigPubSpki);
+      toWipe.push(encPrivBytes, sigPrivBytes);
+    } else {
+      throw new SyzCryptoError("INVALID_FORMAT", "Unsupported or truncated identity backup");
     }
-    return deriveKekFromPassphrase(secret, salt);
+
+    if (
+      (options.expectedEncPubSpki && !constantTimeEqual(encPubSpki, options.expectedEncPubSpki)) ||
+      (options.expectedSigPubSpki && !constantTimeEqual(sigPubSpki, options.expectedSigPubSpki))
+    ) {
+      throw new SyzCryptoError(
+        "KEY_MISMATCH",
+        "Backup holds different public keys than this account has registered"
+      );
+    }
+
+    const subtle = getSubtle();
+    const [encPriv, encPub, sigPriv, sigPub] = await Promise.all([
+      subtle.importKey(
+        "pkcs8",
+        toArrayBuffer(encPrivBytes),
+        { name: "ECDH", namedCurve: "P-256" },
+        false,
+        ["deriveBits"]
+      ),
+      importPublicEncKey(encPubSpki),
+      subtle.importKey(
+        "pkcs8",
+        toArrayBuffer(sigPrivBytes),
+        { name: "ECDSA", namedCurve: "P-256" },
+        false,
+        ["sign"]
+      ),
+      importPublicSigKey(sigPubSpki),
+    ]);
+
+    const identity: IdentityKeyPair = {
+      enc: { privateKey: encPriv, publicKey: encPub },
+      sig: { privateKey: sigPriv, publicKey: sigPub },
+      encPubSpki,
+      sigPubSpki,
+    };
+    await assertIdentityConsistent(identity);
+    return identity;
+  } finally {
+    wipeBytes(...toWipe);
   }
-  if (!(secret instanceof Uint8Array)) {
-    throw new SyzCryptoError("INVALID_FORMAT", `${context} backup requires Uint8Array secret`);
+}
+
+/**
+ * Proves each private key matches its public key: an ECDSA sign/verify round
+ * trip, and ECDH agreement with a fresh ephemeral key computed from both sides.
+ */
+export async function assertIdentityConsistent(identity: IdentityKeyPair): Promise<void> {
+  const subtle = getSubtle();
+  const probe = randomBytes(32);
+  const sig = await subtle.sign(
+    { name: "ECDSA", hash: "SHA-256" },
+    identity.sig.privateKey,
+    toArrayBuffer(probe)
+  );
+  const sigOk = await subtle.verify(
+    { name: "ECDSA", hash: "SHA-256" },
+    identity.sig.publicKey,
+    sig,
+    toArrayBuffer(probe)
+  );
+  const eph = await subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, false, [
+    "deriveBits",
+  ]);
+  const a = new Uint8Array(
+    await subtle.deriveBits({ name: "ECDH", public: eph.publicKey }, identity.enc.privateKey, 256)
+  );
+  const b = new Uint8Array(
+    await subtle.deriveBits({ name: "ECDH", public: identity.enc.publicKey }, eph.privateKey, 256)
+  );
+  const encOk = constantTimeEqual(a, b);
+  wipeBytes(a, b);
+  if (!sigOk || !encOk) {
+    throw new SyzCryptoError("KEY_MISMATCH", "Identity private keys do not match their public keys");
   }
-  return context === "prf"
-    ? deriveKekFromPrf(secret, salt)
-    : deriveKekFromRecoveryKey(secret, salt);
 }
 
 export async function importPublicEncKey(spki: Uint8Array): Promise<CryptoKey> {

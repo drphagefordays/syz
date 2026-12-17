@@ -176,9 +176,13 @@ export function ObjectionDrawer({
     setBusy(true);
     try {
       const reason = (dissentReasons[id] ?? "").trim() || "Proceeding under recorded dissent";
-      const { keyEpoch, ciphertext } = await keyring.encryptCurrent("steward_approval", id, {
-        reason,
-      });
+      // Context binds the rationale to this action and approver (no cross-approval replay).
+      const { keyEpoch, ciphertext } = await keyring.encryptCurrent(
+        "steward_approval",
+        id,
+        { reason },
+        `proceed_under_dissent:${space.membership_id}`
+      );
       await api.approvals.cast(space.space_id, {
         action_type: "proceed_under_dissent",
         target_id: id,

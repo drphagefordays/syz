@@ -209,6 +209,8 @@ export function CirclesPanel({
         keyEpoch = 1;
         payloadCt = await encryptPayload(volatileCircleKey, payload, {
           spaceId: space.space_id,
+          scopeType: "circle",
+          scopeId: circleId,
           entityType: "circle",
           entityId: circleId,
           keyEpoch: 1,
@@ -345,7 +347,8 @@ export function CirclesPanel({
       const { keyEpoch, ciphertext } = await keyring.encryptCurrent(
         "steward_approval",
         circleId,
-        { reason: "Shred circle requested" }
+        { reason: "Shred circle requested" },
+        `shred_circle:${space.membership_id}`
       );
       const res = await api.approvals.cast(space.space_id, {
         action_type: "shred_circle",

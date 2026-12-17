@@ -146,6 +146,8 @@ export function SpaceShell({
     wipeSpaceCache,
     lockVault,
     signOut,
+    keyWarnings,
+    dismissKeyWarning,
   } = useVault();
   const qc = useQueryClient();
 
@@ -1061,6 +1063,25 @@ export function SpaceShell({
             <Card className="border-syz-magenta/60 text-xs text-syz-magentaInk">{keyError}</Card>
           </div>
         )}
+
+        {keyWarnings
+          .filter((w) => w.spaceId === spaceId)
+          .map((w) => (
+            <div role="alert" key={w.id}>
+              <Card className="flex items-start justify-between gap-3 border-syz-magenta/60 text-xs text-syz-magentaInk">
+                <span>
+                  <strong>Key security warning:</strong> {w.message}
+                </span>
+                <button
+                  type="button"
+                  className="shrink-0 underline"
+                  onClick={() => dismissKeyWarning(w.id)}
+                >
+                  Dismiss
+                </button>
+              </Card>
+            </div>
+          ))}
 
         {needsAlias && keyring && (
           <Card className="space-y-3 border-syz-cyan/60">
