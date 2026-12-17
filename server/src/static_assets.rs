@@ -30,6 +30,23 @@ pub async fn serve_spa(uri: Uri) -> Response {
         }
     }
 
+    // M5: unknown API routes and missing hashed assets are real 404s. Serving the
+    // SPA shell with 200 for them hides client bugs and confuses caches.
+    if path == "api" || path.starts_with("api/") {
+        return (
+            StatusCode::NOT_FOUND,
+            [(header::CONTENT_TYPE, "application/json")],
+            r#"{"error":{"code":"NOT_FOUND","message":"Unknown API route"}}"#,
+        )
+            .into_response();
+    }
+    let last_segment = path.rsplit('/').next().unwrap_or("");
+    if path.starts_with("assets/")
+        || (last_segment.contains('.') && !last_segment.ends_with(".html"))
+    {
+        return (StatusCode::NOT_FOUND, "Not found").into_response();
+    }
+
     match WebAssets::get("index.html") {
         Some(index) => (
             StatusCode::OK,

@@ -20,25 +20,30 @@ pub mod spaces;
 pub mod trash;
 
 use axum::{
+    middleware::from_fn_with_state,
     routing::{delete, get, patch, post, put},
     Router,
 };
 
-use crate::db::AppState;
+use crate::{db::AppState, middleware::rate_limit::limit_unauthenticated};
 
-pub fn api_router() -> Router<AppState> {
-    Router::new()
-        .route("/health", get(health::health))
-        // Email-free WebAuthn Passkey auth & key backups
+pub fn api_router(state: &AppState) -> Router<AppState> {
+    // H8: endpoints reachable without a session (plus invite claiming, which
+    // guesses tokens) are rate limited.
+    let rate_limited = Router::new()
         .route("/auth/register/start", post(auth::register_start))
         .route("/auth/register/finish", post(auth::register_finish))
         .route("/auth/login/start", post(auth::login_start))
         .route("/auth/login/finish", post(auth::login_finish))
+        .route("/invites/claim", post(invites::claim_invite))
+        .route_layer(from_fn_with_state(state.clone(), limit_unauthenticated));
+
+    Router::new()
+        .merge(rate_limited)
+        .route("/health", get(health::health))
         .route("/auth/logout", post(auth::logout))
         .route("/auth/me", get(auth::me))
         .route("/auth/keys/backup", post(auth::update_backups))
-        // Invites (claim runs without space context via SECURITY DEFINER helper)
-        .route("/invites/claim", post(invites::claim_invite))
         // Spaces
         .route(
             "/spaces",

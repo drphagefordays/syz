@@ -18,6 +18,7 @@ pub struct AppState {
     pub pool: PgPool,
     pub webauthn: Arc<Webauthn>,
     pub config: Arc<Config>,
+    pub rate_limiter: Arc<crate::middleware::rate_limit::RateLimiter>,
 }
 
 #[derive(Debug, Clone)]

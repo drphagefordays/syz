@@ -45,15 +45,17 @@ fn contribution_transition_allowed(
     to: ContributionStatus,
 ) -> bool {
     use ContributionStatus::*;
-    match (from, to) {
-        (Some(a), b) if a == b => true,
-        (None, Interested | Committed) => true,
-        (Some(Interested), Committed | SteppedBack) => true,
-        (Some(Committed), Completed | SteppedBack | Interested) => true,
-        (Some(Completed), Committed) => true,
-        (Some(SteppedBack), Interested | Committed) => true,
-        _ => false,
+    if from == Some(to) {
+        return true;
     }
+    matches!(
+        (from, to),
+        (None, Interested | Committed)
+            | (Some(Interested), Committed | SteppedBack)
+            | (Some(Committed), Completed | SteppedBack | Interested)
+            | (Some(Completed), Committed)
+            | (Some(SteppedBack), Interested | Committed)
+    )
 }
 
 #[derive(Serialize)]

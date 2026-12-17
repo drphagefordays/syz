@@ -134,3 +134,64 @@ END;
 $$;
 REVOKE ALL ON FUNCTION syz_claim_invite(bytea, uuid) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION syz_claim_invite(bytea, uuid) TO syz_app;
+
+-- ---------------------------------------------------------------------------
+-- M1 (observer write guard): observers are read-only in the RBAC matrix, but
+-- the graph/contribution/objection policies only require active membership.
+-- Restrictive policies make the database enforce the same rule, so a bug in a
+-- Rust handler cannot let an observer write.
+-- ---------------------------------------------------------------------------
+CREATE OR REPLACE FUNCTION syz_can_write(p_space_id uuid)
+RETURNS boolean
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public, pg_temp AS $$
+  SELECT EXISTS (
+    SELECT 1 FROM space_memberships sm
+    WHERE sm.space_id = p_space_id
+      AND sm.user_id = syz_current_user_id()
+      AND sm.status = 'active'
+      AND sm.role <> 'observer'
+  );
+$$;
+REVOKE ALL ON FUNCTION syz_can_write(uuid) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION syz_can_write(uuid) TO syz_app;
+
+DO $$
+DECLARE
+  t text;
+BEGIN
+  FOREACH t IN ARRAY ARRAY[
+    'goals', 'methods', 'resources', 'method_resource_requirements',
+    'goal_edges', 'contributions', 'objections'
+  ] LOOP
+    EXECUTE format('DROP POLICY IF EXISTS %I ON %I', t || '_writer_insert', t);
+    EXECUTE format('DROP POLICY IF EXISTS %I ON %I', t || '_writer_update', t);
+    EXECUTE format('DROP POLICY IF EXISTS %I ON %I', t || '_writer_delete', t);
+    EXECUTE format(
+      'CREATE POLICY %I ON %I AS RESTRICTIVE FOR INSERT WITH CHECK (syz_can_write(space_id))',
+      t || '_writer_insert', t);
+    EXECUTE format(
+      'CREATE POLICY %I ON %I AS RESTRICTIVE FOR UPDATE USING (syz_can_write(space_id)) WITH CHECK (syz_can_write(space_id))',
+      t || '_writer_update', t);
+    EXECUTE format(
+      'CREATE POLICY %I ON %I AS RESTRICTIVE FOR DELETE USING (syz_can_write(space_id))',
+      t || '_writer_delete', t);
+  END LOOP;
+END $$;
+
+-- Any remaining SECURITY DEFINER helper that still has the default PUBLIC
+-- EXECUTE grant loses it; syz_app keeps explicit access.
+DO $$
+DECLARE
+  f record;
+BEGIN
+  FOR f IN
+    SELECT p.oid::regprocedure AS sig
+    FROM pg_proc p
+    WHERE p.pronamespace = 'public'::regnamespace
+      AND p.prosecdef
+      AND has_function_privilege('public', p.oid, 'EXECUTE')
+  LOOP
+    EXECUTE format('REVOKE ALL ON FUNCTION %s FROM PUBLIC', f.sig);
+    EXECUTE format('GRANT EXECUTE ON FUNCTION %s TO syz_app', f.sig);
+  END LOOP;
+END $$;

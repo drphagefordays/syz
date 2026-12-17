@@ -231,6 +231,18 @@ async fn proceed_under_dissent_respects_timebox_except_urgent() {
     .await
     .unwrap();
 
+    // H14: an active goal needs an agreed method to count as Ready.
+    sqlx::query(
+        "INSERT INTO methods (space_id, goal_id, status, no_resource_needed, key_epoch, payload_ct) VALUES ($1, $2, 'active_required', true, 1, $4), ($1, $3, 'active_required', true, 1, $4)",
+    )
+    .bind(space)
+    .bind(g_normal)
+    .bind(g_urgent)
+    .bind(vec![5u8; 32])
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+
     sqlx::query(
         "INSERT INTO objections (id, space_id, target_type, target_id, raised_by_membership_id, severity, category, status, review_due_at, key_epoch, payload_ct) VALUES ($1, $2, 'goal', $3, $4, 'paramount_blocking', 'local', 'open', now() + interval '72 hours', 1, $5), ($6, $2, 'goal', $7, $4, 'paramount_blocking', 'local', 'open', now() + interval '24 hours', 1, $5)",
     )

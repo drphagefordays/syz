@@ -1,48 +1,98 @@
+# M10/C9/H12 hardening:
+#  * images pinned by digest
+#  * SYZ_APP_DB_PASSWORD is passed to Postgres, whose init script creates the
+#    syz_app role with it (server/scripts/init-roles.sh, first start only)
+#  * migrations run in a one-shot `migrate` service with the owner role; the
+#    long-running `app` only ever holds the non-superuser syz_app credentials
+#  * containers drop capabilities and cannot gain privileges; app is read-only
 services:
   postgres:
-    image: postgres:16-alpine
+    image: postgres:16-alpine@sha256:32d89e53fae4fdd5b1dfc4d5b3bab30ddc63bc11828467ac89f80e4fcb9ae585
     restart: unless-stopped
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-syz}
       POSTGRES_USER: ${POSTGRES_USER:-syz_admin}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change_me_admin_password}
+      SYZ_APP_DB_PASSWORD: ${SYZ_APP_DB_PASSWORD:-change_me_app_password}
     ports:
       - "127.0.0.1:${SYZ_PG_HOST_PORT:-5433}:5432"
     volumes:
       - syz_pgdata:/var/lib/postgresql/data
-      - ./server/scripts/init-roles.sql:/docker-entrypoint-initdb.d/00-init-roles.sql:ro
+      - ./server/scripts/init-roles.sh:/docker-entrypoint-initdb.d/00-init-roles.sh:ro
     command:
       - postgres
       - -c
       - shared_buffers=128MB
       - -c
       - max_connections=50
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - SETGID
+      - SETUID
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-syz_admin} -d ${POSTGRES_DB:-syz}"]
       interval: 5s
       timeout: 3s
       retries: 10
 
-  app:
+  migrate:
     profiles: ["full"]
     build:
       context: .
       dockerfile: Dockerfile
-    restart: unless-stopped
+    image: syz-app:local
+    command: ["migrate"]
+    restart: "no"
     depends_on:
       postgres:
         condition: service_healthy
     environment:
+      SYZ_MIGRATION_DATABASE_URL: postgres://${POSTGRES_USER:-syz_admin}:${POSTGRES_PASSWORD:-change_me_admin_password}@postgres:5432/${POSTGRES_DB:-syz}
+      RUST_LOG: ${RUST_LOG:-syz_server=info}
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+  app:
+    profiles: ["full"]
+    image: syz-app:local
+    pull_policy: never
+    command: ["serve"]
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    environment:
       SYZ_BIND_ADDR: 0.0.0.0:8080
       DATABASE_URL: postgres://syz_app:${SYZ_APP_DB_PASSWORD:-change_me_app_password}@postgres:5432/${POSTGRES_DB:-syz}
-      SYZ_MIGRATION_DATABASE_URL: postgres://${POSTGRES_USER:-syz_admin}:${POSTGRES_PASSWORD:-change_me_admin_password}@postgres:5432/${POSTGRES_DB:-syz}
       SYZ_RP_ID: ${SYZ_RP_ID:-localhost}
       SYZ_RP_ORIGIN: ${SYZ_RP_ORIGIN:-http://localhost:8080}
       SYZ_RP_NAME: ${SYZ_RP_NAME:-Syz}
-      SYZ_COOKIE_SECURE: ${SYZ_COOKIE_SECURE:-false}
+      # Empty = derive from SYZ_RP_ORIGIN (https -> Secure + __Host- cookie).
+      SYZ_COOKIE_SECURE: ${SYZ_COOKIE_SECURE:-}
+      SYZ_SESSION_TTL_HOURS: ${SYZ_SESSION_TTL_HOURS:-168}
+      SYZ_ALLOWED_ORIGINS: ${SYZ_ALLOWED_ORIGINS:-}
+      SYZ_TRUST_PROXY: ${SYZ_TRUST_PROXY:-false}
       RUST_LOG: ${RUST_LOG:-syz_server=info,tower_http=info}
     ports:
       - "127.0.0.1:8080:8080"
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
 
   # Run Rust checks & Postgres RLS integration tests with zero local Rust/MSVC install:
   #   docker compose --profile test run --rm rust-test
@@ -62,7 +112,7 @@ services:
       - ./web/dist:/app/web/dist:ro
       - syz_cargo_registry:/usr/local/cargo/registry
       - syz_cargo_target:/cargo-target
-    command: ["cargo", "test"]
+    command: ["cargo", "test", "--locked"]
 
 volumes:
   syz_pgdata:

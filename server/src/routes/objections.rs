@@ -132,13 +132,13 @@ const OPEN_STATUSES: [ObjectionStatus; 4] = [
 /// (`overdue` is derived from the timebox), and terminal states never change.
 pub fn objection_transition_allowed(from: ObjectionStatus, to: ObjectionStatus) -> bool {
     use ObjectionStatus::*;
-    match (from, to) {
-        (Open, InDiscussion | Resolved | Withdrawn | Escalated) => true,
-        (InDiscussion, Resolved | Withdrawn | Escalated) => true,
-        (Overdue, InDiscussion | Resolved | Withdrawn | Escalated) => true,
-        (Escalated, InDiscussion | Resolved | Withdrawn) => true,
-        _ => false,
-    }
+    matches!(
+        (from, to),
+        (Open, InDiscussion | Resolved | Withdrawn | Escalated)
+            | (InDiscussion, Resolved | Withdrawn | Escalated)
+            | (Overdue, InDiscussion | Resolved | Withdrawn | Escalated)
+            | (Escalated, InDiscussion | Resolved | Withdrawn)
+    )
 }
 
 /// Promotes expired open/in_discussion paramount objections to `overdue` (stays blocking).
