@@ -10,6 +10,9 @@ use crate::{
     models::MemberRole,
 };
 
+/// Per-transaction statement timeout; bounds the cost of any single request query.
+const STATEMENT_TIMEOUT: &str = "15s";
+
 #[derive(Clone)]
 pub struct AppState {
     pub pool: PgPool,
@@ -27,8 +30,11 @@ pub struct ActiveMembership {
 /// Begins a transaction scoped to the authenticated user (no space context).
 pub async fn begin_user_tx(pool: &PgPool, user_id: Uuid) -> ApiResult<Transaction<'_, Postgres>> {
     let mut tx = pool.begin().await?;
-    sqlx::query("SELECT set_config('app.current_user_id', $1, true)")
-        .bind(user_id.to_string())
+    sqlx::query(
+        "SELECT set_config('app.current_user_id', $1, true), set_config('statement_timeout', $2, true)",
+    )
+    .bind(user_id.to_string())
+    .bind(STATEMENT_TIMEOUT)
         .execute(&mut *tx)
         .await?;
     Ok(tx)
@@ -43,10 +49,11 @@ pub async fn begin_space_tx(
 ) -> ApiResult<(Transaction<'_, Postgres>, ActiveMembership)> {
     let mut tx = pool.begin().await?;
     sqlx::query(
-        "SELECT set_config('app.current_user_id', $1, true), set_config('app.current_space_id', $2, true)",
+        "SELECT set_config('app.current_user_id', $1, true), set_config('app.current_space_id', $2, true), set_config('statement_timeout', $3, true)",
     )
     .bind(user_id.to_string())
     .bind(space_id.to_string())
+    .bind(STATEMENT_TIMEOUT)
     .execute(&mut *tx)
     .await?;
 
@@ -110,6 +117,10 @@ pub async fn required_steward_quorum(
     Ok((count.clamp(1, 2), count))
 }
 
+/// Records a skeleton activity event. Visibility and circle scope are derived inside
+/// Postgres from the entity (`syz_record_activity`), so a restricted goal, method,
+/// resource, edge, objection or circle never appears in the space-wide feed.
+/// `meta` must not contain entity ids other than `entity_id`.
 pub async fn record_activity(
     tx: &mut Transaction<'_, Postgres>,
     space_id: Uuid,
@@ -119,19 +130,14 @@ pub async fn record_activity(
     entity_id: Uuid,
     meta: serde_json::Value,
 ) -> ApiResult<()> {
-    sqlx::query(
-        r#"
-        INSERT INTO activity_events (space_id, visibility, actor_id, event_type, entity_type, entity_id, meta_json)
-        VALUES ($1, 'space', $2, $3, $4, $5, $6)
-        "#,
-    )
-    .bind(space_id)
-    .bind(actor_id)
-    .bind(event_type)
-    .bind(entity_type)
-    .bind(entity_id)
-    .bind(meta)
-    .execute(&mut **tx)
-    .await?;
+    sqlx::query("SELECT syz_record_activity($1, $2, $3, $4, $5, $6)")
+        .bind(space_id)
+        .bind(actor_id)
+        .bind(event_type)
+        .bind(entity_type)
+        .bind(entity_id)
+        .bind(meta)
+        .execute(&mut **tx)
+        .await?;
     Ok(())
 }

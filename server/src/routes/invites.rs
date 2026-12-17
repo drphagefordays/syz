@@ -10,7 +10,11 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
-    db::{begin_space_tx, begin_user_tx, ensure_current_epoch, record_activity, AppState},
+    db::{
+        begin_space_tx, begin_user_tx, ensure_current_epoch, record_activity,
+        required_steward_quorum, AppState,
+    },
+    domain::validate::ensure_circles_visible,
     error::{ApiError, ApiResult},
     middleware::auth::{hash_token, AuthSession},
     models::{decode_b64, encode_b64, MemberRole, MembershipStatus},
@@ -80,6 +84,20 @@ pub async fn create_invite(
 
     let ttl = req.ttl_hours.clamp(1, 24 * 30);
     let label_ct = decode_b64(&req.label_ct_b64, "label_ct_b64")?;
+
+    // C2: target circles must be real, visible circles of THIS space.
+    ensure_circles_visible(&mut tx, space_id, &req.target_circle_ids).await?;
+
+    // H5: once two stewards exist, new stewards are only created via promote_steward quorum.
+    if req.role == MemberRole::Steward {
+        let (_, steward_count) = required_steward_quorum(&mut tx, space_id).await?;
+        if steward_count >= 2 {
+            return Err(ApiError::conflict(
+                "QUORUM_REQUIRED",
+                "Invite as coordinator/member, then propose promote_steward via /approvals",
+            ));
+        }
+    }
 
     let mut raw = [0u8; 24];
     rand::thread_rng().fill_bytes(&mut raw);

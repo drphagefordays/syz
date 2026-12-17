@@ -77,14 +77,7 @@ impl IntoResponse for ApiError {
             ApiError::Forbidden(m) => (StatusCode::FORBIDDEN, "FORBIDDEN", m),
             ApiError::NotFound(m) => (StatusCode::NOT_FOUND, "NOT_FOUND", m),
             ApiError::Conflict { code, message } => (StatusCode::CONFLICT, code, message),
-            ApiError::Database(err) => {
-                tracing::error!(error = ?err, "database error");
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "DATABASE_ERROR",
-                    "An internal storage error occurred".to_string(),
-                )
-            }
+            ApiError::Database(err) => map_database_error(err),
             ApiError::Internal(m) => {
                 tracing::error!(error = %m, "internal error");
                 (
@@ -102,6 +95,59 @@ impl IntoResponse for ApiError {
             }),
         )
             .into_response()
+    }
+}
+
+/// Maps well-known SQLSTATEs to client errors instead of a blanket 500.
+/// See https://www.postgresql.org/docs/16/errcodes-appendix.html
+fn map_database_error(err: sqlx::Error) -> (StatusCode, &'static str, String) {
+    if let sqlx::Error::RowNotFound = err {
+        return (StatusCode::NOT_FOUND, "NOT_FOUND", "Not found".to_string());
+    }
+    let code = err
+        .as_database_error()
+        .and_then(|e| e.code())
+        .map(|c| c.into_owned());
+    match code.as_deref() {
+        Some("23505") => (
+            StatusCode::CONFLICT,
+            "ALREADY_EXISTS",
+            "A record with this identity already exists".to_string(),
+        ),
+        Some("23503") => (
+            StatusCode::CONFLICT,
+            "REFERENCE_CONFLICT",
+            "A referenced record does not exist in this space or is still in use".to_string(),
+        ),
+        Some("23514") | Some("23502") | Some("22023") | Some("22P02") => (
+            StatusCode::BAD_REQUEST,
+            "CONSTRAINT_VIOLATION",
+            "The request violates a data constraint".to_string(),
+        ),
+        Some("42501") => (
+            StatusCode::FORBIDDEN,
+            "FORBIDDEN",
+            "You do not have access to this resource".to_string(),
+        ),
+        Some("P0002") => (StatusCode::NOT_FOUND, "NOT_FOUND", "Not found".to_string()),
+        Some("40001") | Some("40P01") | Some("55P03") => (
+            StatusCode::CONFLICT,
+            "RETRY",
+            "Concurrent update detected. Retry the request.".to_string(),
+        ),
+        Some("57014") => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "TIMEOUT",
+            "The request took too long".to_string(),
+        ),
+        _ => {
+            tracing::error!(error = ?err, "database error");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "DATABASE_ERROR",
+                "An internal storage error occurred".to_string(),
+            )
+        }
     }
 }
 

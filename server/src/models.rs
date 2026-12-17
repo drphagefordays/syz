@@ -42,6 +42,7 @@ pub enum StewardActionType {
     ShredCircle,
     RemoveSteward,
     DemoteSteward,
+    PromoteSteward,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, sqlx::Type)]
