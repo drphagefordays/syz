@@ -82,6 +82,10 @@ pub fn api_router() -> Router<AppState> {
         )
         .route("/spaces/{space_id}/keys/rotate", post(keys::rotate_epoch))
         .route(
+            "/spaces/{space_id}/keys/reencrypt-batch",
+            post(keys::reencrypt_batch),
+        )
+        .route(
             "/spaces/{space_id}/keys/reencrypt-space",
             post(keys::reencrypt_space_and_prune),
         )

@@ -12,10 +12,11 @@ use crate::{
     domain::{
         graph::{ensure_no_cycle, lock_space_graph, recompute_space_readiness},
         state_machine::validate_method_transition,
+        validate::double_option,
     },
     error::{ApiError, ApiResult},
     middleware::auth::AuthSession,
-    models::{decode_b64, encode_b64, MemberRole, MethodStatus, RequirementRole},
+    models::{decode_b64, encode_b64, MethodStatus, RequirementRole},
     rbac::{require_permission, Permission},
     routes::goals::{expected_scope_epoch, fetch_goal_dto},
 };
@@ -75,8 +76,11 @@ pub struct UpdateMethodRequest {
     pub expected_version: i32,
     pub status: Option<MethodStatus>,
     pub no_resource_needed: Option<bool>,
+    /// absent = keep, null = clear, value = set (H10).
+    #[serde(default, deserialize_with = "double_option")]
     pub estimated_minutes: Option<Option<i32>>,
     pub capacity_min: Option<i32>,
+    #[serde(default, deserialize_with = "double_option")]
     pub capacity_max: Option<Option<i32>>,
     pub sort_order: Option<i32>,
     pub key_epoch: Option<i32>,
@@ -364,6 +368,8 @@ pub async fn update_method(
             .await?;
     }
 
+    // H10: one statement, so swapping capacity_min/max never trips the CHECK midway,
+    // and nullable fields can be cleared explicitly.
     let affected = sqlx::query(
         r#"
         UPDATE methods
@@ -371,6 +377,8 @@ pub async fn update_method(
             no_resource_needed = COALESCE($2, no_resource_needed),
             capacity_min = COALESCE($3, capacity_min),
             sort_order = COALESCE($4, sort_order),
+            estimated_minutes = CASE WHEN $8 THEN $9 ELSE estimated_minutes END,
+            capacity_max = CASE WHEN $10 THEN $11 ELSE capacity_max END,
             version = version + 1,
             updated_at = now()
         WHERE id = $5 AND space_id = $6 AND version = $7
@@ -383,27 +391,16 @@ pub async fn update_method(
     .bind(method_id)
     .bind(space_id)
     .bind(req.expected_version)
+    .bind(req.estimated_minutes.is_some())
+    .bind(req.estimated_minutes.flatten())
+    .bind(req.capacity_max.is_some())
+    .bind(req.capacity_max.flatten())
     .execute(&mut *tx)
     .await?
     .rows_affected();
 
     if affected == 0 {
         return Err(ApiError::version_conflict());
-    }
-
-    if let Some(est) = req.estimated_minutes {
-        sqlx::query("UPDATE methods SET estimated_minutes = $1 WHERE id = $2")
-            .bind(est)
-            .bind(method_id)
-            .execute(&mut *tx)
-            .await?;
-    }
-    if let Some(cmax) = req.capacity_max {
-        sqlx::query("UPDATE methods SET capacity_max = $1 WHERE id = $2")
-            .bind(cmax)
-            .bind(method_id)
-            .execute(&mut *tx)
-            .await?;
     }
 
     recompute_space_readiness(&mut tx, space_id).await?;
@@ -439,24 +436,22 @@ pub async fn soft_delete_method(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// L9/H7: steward or the parent goal's creator; dependents removed in SQL.
 pub async fn shred_method(
     State(state): State<AppState>,
     session: AuthSession,
     Path((space_id, method_id)): Path<(Uuid, Uuid)>,
 ) -> ApiResult<StatusCode> {
     let (mut tx, me) = begin_space_write_tx(&state.pool, session.user_id, space_id).await?;
-    if me.role != MemberRole::Steward {
-        require_permission(me.role, Permission::EditGraph)?;
-    }
-    lock_space_graph(&mut tx, space_id).await?;
-    sqlx::query("SELECT set_config('app.include_deleted', 'true', true)")
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query("DELETE FROM methods WHERE id = $1 AND space_id = $2")
-        .bind(method_id)
+    require_permission(me.role, Permission::EditGraph)?;
+    let deleted: bool = sqlx::query_scalar("SELECT syz_hard_delete_method($1, $2, false)")
         .bind(space_id)
-        .execute(&mut *tx)
+        .bind(method_id)
+        .fetch_one(&mut *tx)
         .await?;
+    if !deleted {
+        return Err(ApiError::NotFound("Method not found".to_string()));
+    }
     recompute_space_readiness(&mut tx, space_id).await?;
     tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
@@ -535,14 +530,19 @@ pub async fn unlink_resource(
     require_permission(me.role, Permission::EditGraph)?;
     lock_space_graph(&mut tx, space_id).await?;
 
-    sqlx::query(
+    let deleted = sqlx::query(
         "DELETE FROM method_resource_requirements WHERE space_id = $1 AND method_id = $2 AND resource_id = $3",
     )
     .bind(space_id)
     .bind(method_id)
     .bind(resource_id)
     .execute(&mut *tx)
-    .await?;
+    .await?
+    .rows_affected();
+    // L7
+    if deleted == 0 {
+        return Err(ApiError::NotFound("Link not found".to_string()));
+    }
 
     recompute_space_readiness(&mut tx, space_id).await?;
     tx.commit().await?;

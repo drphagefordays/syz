@@ -130,7 +130,7 @@ pub enum RequirementRole {
     RequiresAccess,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, sqlx::Type)]
+#[derive(Debug, Clone, Copy, PartialEq, Hash, Eq, Serialize, Deserialize, sqlx::Type)]
 #[sqlx(type_name = "goal_edge_type", rename_all = "snake_case")]
 #[serde(rename_all = "snake_case")]
 pub enum GoalEdgeType {
@@ -220,7 +220,11 @@ pub struct KeyEnvelopeDto {
     pub cipher_suite: String,
     pub recipient_membership_id: Uuid,
     pub wrapped_by_membership_id: Uuid,
+    /// Signer's identity signing key as the SERVER reports it. Clients must not trust
+    /// it blindly: pin it (TOFU) or compare with their own key (crypto C-1).
     pub wrapped_by_sig_pub_b64: String,
+    /// Signer's membership status; 'revoked' signers' historical envelopes stay readable (C4).
+    pub wrapped_by_status: MembershipStatus,
     pub wrapped_key_b64: String,
     pub signature_b64: String,
 }

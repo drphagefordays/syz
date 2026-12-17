@@ -756,13 +756,17 @@ pub async fn soft_delete_objection(
     sqlx::query("SELECT set_config('app.include_deleted', 'true', true)")
         .execute(&mut *tx)
         .await?;
-    sqlx::query(
+    let deleted = sqlx::query(
         "UPDATE objections SET deleted_at = now(), updated_at = now() WHERE id = $1 AND space_id = $2 AND deleted_at IS NULL",
     )
     .bind(objection_id)
     .bind(space_id)
     .execute(&mut *tx)
-    .await?;
+    .await?
+    .rows_affected();
+    if deleted == 0 {
+        return Err(ApiError::NotFound("Objection not found".to_string()));
+    }
     recompute_space_readiness(&mut tx, space_id).await?;
     record_activity(
         &mut tx,

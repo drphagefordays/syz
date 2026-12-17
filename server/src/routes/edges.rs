@@ -155,11 +155,16 @@ pub async fn delete_edge(
     require_permission(me.role, Permission::EditGraph)?;
     lock_space_graph(&mut tx, space_id).await?;
 
-    sqlx::query("DELETE FROM goal_edges WHERE id = $1 AND space_id = $2")
+    let deleted = sqlx::query("DELETE FROM goal_edges WHERE id = $1 AND space_id = $2")
         .bind(edge_id)
         .bind(space_id)
         .execute(&mut *tx)
-        .await?;
+        .await?
+        .rows_affected();
+    // L7: deleting nothing is a 404, not a silent 204.
+    if deleted == 0 {
+        return Err(ApiError::NotFound("Edge not found".to_string()));
+    }
 
     recompute_space_readiness(&mut tx, space_id).await?;
     tx.commit().await?;
