@@ -994,3 +994,51 @@ GRANT EXECUTE ON FUNCTION syz_hard_delete_goal(uuid, uuid, boolean) TO syz_app;
 GRANT EXECUTE ON FUNCTION syz_hard_delete_method(uuid, uuid, boolean) TO syz_app;
 GRANT EXECUTE ON FUNCTION syz_hard_delete_resource(uuid, uuid, boolean) TO syz_app;
 GRANT EXECUTE ON FUNCTION syz_shred_circle(uuid, uuid) TO syz_app;
+
+-- After a goal changes visibility: pin objections on it (and its methods / local
+-- resources) to the goal's circle when it is no longer space-visible, and re-derive
+-- the scope of its existing activity rows so old events stop leaking (C1/C7).
+CREATE OR REPLACE FUNCTION syz_after_goal_scope_change(p_space_id uuid, p_goal_id uuid)
+RETURNS void
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
+DECLARE
+  v_uid uuid := syz_assert_space_context(p_space_id, false);
+  v_vis visibility_tier;
+  v_circle uuid;
+  v_ids uuid[];
+BEGIN
+  SELECT g.visibility, g.circle_id INTO v_vis, v_circle
+  FROM goals g WHERE g.id = p_goal_id AND g.space_id = p_space_id;
+  IF NOT FOUND OR NOT syz_goal_visible_to(p_goal_id, v_uid) THEN
+    RAISE EXCEPTION 'NOT_FOUND' USING ERRCODE = 'P0002';
+  END IF;
+
+  SELECT array_agg(x) INTO v_ids FROM (
+    SELECT p_goal_id AS x
+    UNION ALL SELECT m.id FROM methods m WHERE m.goal_id = p_goal_id
+    UNION ALL SELECT r.id FROM resources r
+      WHERE r.space_id = p_space_id AND r.scope_goal_id = p_goal_id AND r.is_shared = false
+    UNION ALL SELECT e.id FROM goal_edges e
+      WHERE e.space_id = p_space_id AND (e.upstream_goal_id = p_goal_id OR e.downstream_goal_id = p_goal_id)
+  ) t;
+
+  IF v_vis <> 'space' THEN
+    UPDATE objections SET assigned_circle_id = v_circle, updated_at = now()
+    WHERE space_id = p_space_id AND target_id = ANY(v_ids)
+      AND assigned_circle_id IS DISTINCT FROM v_circle;
+  END IF;
+
+  v_ids := v_ids || COALESCE(
+    (SELECT array_agg(o.id) FROM objections o WHERE o.space_id = p_space_id AND o.target_id = ANY(v_ids)),
+    '{}');
+
+  UPDATE activity_events a
+  SET (visibility, circle_id) = (
+    SELECT s.visibility, s.circle_id
+    FROM syz_activity_scope_internal(a.space_id, a.entity_type, a.entity_id) s
+  )
+  WHERE a.space_id = p_space_id AND a.entity_id = ANY(v_ids);
+END;
+$$;
+REVOKE ALL ON FUNCTION syz_after_goal_scope_change(uuid, uuid) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION syz_after_goal_scope_change(uuid, uuid) TO syz_app;

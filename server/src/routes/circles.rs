@@ -13,8 +13,8 @@ use crate::{
         graph::{lock_space_graph, recompute_space_readiness},
         validate::{
             check_envelope_shape, circle_current_epoch, ensure_active_memberships,
-            ensure_circles_visible, ensure_no_duplicate_envelopes, insert_envelopes,
-            insert_envelopes_skip_existing,
+            ensure_circles_visible, ensure_no_duplicate_envelopes, ensure_unique_ids,
+            insert_envelopes, insert_envelopes_skip_existing,
         },
     },
     error::{ApiError, ApiResult},
@@ -436,6 +436,9 @@ pub async fn change_goal_visibility(
     require_permission(me.role, Permission::EditGraph)?;
 
     let _ = fetch_goal_dto(&mut tx, space_id, goal_id).await?;
+    if let (VisibilityTier::Space, Some(cid)) = (req.visibility, req.circle_id) {
+        ensure_circles_visible(&mut tx, space_id, &[cid]).await?;
+    }
     let expected_ep = expected_scope_epoch(
         &mut tx,
         space_id,
@@ -454,6 +457,33 @@ pub async fn change_goal_visibility(
 
     let goal_ct = decode_b64(&req.goal_payload_ct_b64, "goal_payload_ct_b64")?;
     lock_space_graph(&mut tx, space_id).await?;
+
+    // Every live method and local resource must be re-encrypted under the new scope;
+    // anything left behind would stay readable with the old key (or unreadable).
+    let live_methods: Vec<Uuid> =
+        sqlx::query_scalar("SELECT id FROM methods WHERE goal_id = $1 AND space_id = $2")
+            .bind(goal_id)
+            .bind(space_id)
+            .fetch_all(&mut *tx)
+            .await?;
+    let live_resources: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM resources WHERE scope_goal_id = $1 AND space_id = $2 AND is_shared = false",
+    )
+    .bind(goal_id)
+    .bind(space_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    let sent_methods: Vec<Uuid> = req.methods.iter().map(|m| m.id).collect();
+    let sent_resources: Vec<Uuid> = req.local_resources.iter().map(|r| r.id).collect();
+    ensure_unique_ids(&sent_methods, "methods")?;
+    ensure_unique_ids(&sent_resources, "local_resources")?;
+    let same = |a: &[Uuid], b: &[Uuid]| a.len() == b.len() && a.iter().all(|x| b.contains(x));
+    if !same(&live_methods, &sent_methods) || !same(&live_resources, &sent_resources) {
+        return Err(ApiError::conflict(
+            "REENCRYPT_INCOMPLETE",
+            "Re-encrypt every method and local resource of this goal (reload and retry)",
+        ));
+    }
 
     sqlx::query(
         r#"
@@ -501,6 +531,12 @@ pub async fn change_goal_visibility(
         .execute(&mut *tx)
         .await?;
     }
+
+    sqlx::query("SELECT syz_after_goal_scope_change($1, $2)")
+        .bind(space_id)
+        .bind(goal_id)
+        .execute(&mut *tx)
+        .await?;
 
     recompute_space_readiness(&mut tx, space_id).await?;
     tx.commit().await?;
