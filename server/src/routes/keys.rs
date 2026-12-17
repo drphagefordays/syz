@@ -211,7 +211,7 @@ pub async fn rotate_epoch(
     match req.scope_type {
         ScopeType::Space => {
             sqlx::query(
-                "UPDATE spaces SET current_key_epoch = $1, updated_at = now() WHERE id = $2",
+                "UPDATE spaces SET current_key_epoch = $1, rotation_required_since = NULL, updated_at = now() WHERE id = $2",
             )
             .bind(next_epoch)
             .bind(space_id)
@@ -226,7 +226,7 @@ pub async fn rotate_epoch(
         }
         ScopeType::Circle => {
             sqlx::query(
-                "UPDATE circles SET current_key_epoch = $1, updated_at = now() WHERE id = $2 AND space_id = $3",
+                "UPDATE circles SET current_key_epoch = $1, rotation_required_since = NULL, updated_at = now() WHERE id = $2 AND space_id = $3",
             )
             .bind(next_epoch)
             .bind(req.scope_id)

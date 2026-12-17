@@ -63,7 +63,11 @@ export function MembersPanel({
   const isSteward = space.role === "steward";
   // H-8: after removing an active member the old epoch key is still in their hands;
   // keep a rotation prompt up until the steward rotates.
-  const [rotationDue, setRotationDue] = useState(false);
+  // M-6: the server remembers a pending rotation (rotation_required_since) so the prompt
+  // survives reloads and reaches every steward; the local flag covers the moment before
+  // the space query refetches.
+  const [rotationDueLocal, setRotationDue] = useState(false);
+  const rotationDue = rotationDueLocal || Boolean(space.rotation_required_since);
 
   const [inviteLabel, setInviteLabel] = useState("");
   const [inviteRole, setInviteRole] = useState<MemberRole>("member");
@@ -441,10 +445,10 @@ export function MembersPanel({
     }
   }
 
-  async function handleRotateEpoch() {
+  async function handleRotateEpoch(statusPrefix?: string) {
     if (!identity || isOffline) return;
     setError(null);
-    setStatusMsg(null);
+    setStatusMsg(statusPrefix ?? null);
     setBusy(true);
     try {
       // H-8: never rotate from a cached roster: a member revoked moments ago in another
@@ -497,8 +501,9 @@ export function MembersPanel({
       await onKeysRotated();
       setRotationDue(false);
       await qc.invalidateQueries({ queryKey: ["memberships", space.space_id] });
+      await qc.invalidateQueries({ queryKey: ["space", space.space_id] });
       setStatusMsg(
-        `Rotated Space Key to epoch ${nextEpoch} for ${activeRecipients.length} active member(s).`
+        `${statusPrefix ? `${statusPrefix} ` : ""}Rotated Space Key to epoch ${nextEpoch} for ${activeRecipients.length} active member(s).`
       );
     } catch (err) {
       setError(err instanceof Error ? err.message : "Epoch rotation failed");
@@ -565,6 +570,9 @@ export function MembersPanel({
     setError(null);
     setStatusMsg(null);
     setBusy(true);
+    // M-6: an active member held the current Space Key, so rotate straight after the
+    // removal. If that fails, the server-side flag keeps the "Rotate now" prompt up.
+    let rotateWithPrefix: string | null = null;
     try {
       if (role === "steward" && status === "active") {
         const { keyEpoch, ciphertext } = await keyring.encryptCurrent(
@@ -579,23 +587,29 @@ export function MembersPanel({
           key_epoch: keyEpoch,
           reason_ct_b64: toBase64(ciphertext),
         });
-        if (res.executed) setRotationDue(true);
+        if (res.executed) {
+          setRotationDue(true);
+          rotateWithPrefix = "Steward removed (quorum met).";
+        }
         setStatusMsg(
           res.executed
-            ? "Steward removed (quorum met). Rotate the Space Key epoch now."
+            ? "Steward removed (quorum met). Rotating the Space Key\u2026"
             : `Removal cosign recorded (${res.approvals_count}/${res.required_count}). A second steward must confirm.`
         );
       } else {
         const res = await api.memberships.revoke(space.space_id, membershipId);
-        if (status === "active") setRotationDue(true);
         const orphanNote =
           res.orphaned_paramount_objections > 0
             ? ` Warning: ${res.orphaned_paramount_objections} open paramount objection(s) were held by this member.`
             : "";
+        if (status === "active") {
+          setRotationDue(true);
+          rotateWithPrefix = `Member removed.${orphanNote}`;
+        }
         setStatusMsg(
           status === "pending_approval"
             ? "Pending join request rejected."
-            : `Member removed. Rotate the Space Key epoch to block future reads.${orphanNote}`
+            : `Member removed.${orphanNote} Rotating the Space Key\u2026`
         );
       }
       setConfirmAction(null);
@@ -603,10 +617,12 @@ export function MembersPanel({
       await qc.invalidateQueries({ queryKey: ["approvals", space.space_id] });
       await qc.invalidateQueries({ queryKey: ["space", space.space_id] });
     } catch (err) {
+      rotateWithPrefix = null;
       setError(err instanceof Error ? err.message : "Failed to remove member");
     } finally {
       setBusy(false);
     }
+    if (rotateWithPrefix !== null) await handleRotateEpoch(rotateWithPrefix);
   }
 
   async function handleExportRecoveryKey() {
@@ -719,7 +735,7 @@ export function MembersPanel({
             A member was removed but still holds the current Space Key. Rotate now so they cannot
             read anything written from here on.
           </span>
-          <Button variant="secondary" disabled={busy || isOffline} onClick={handleRotateEpoch}>
+          <Button variant="secondary" disabled={busy || isOffline} onClick={() => void handleRotateEpoch()}>
             <RefreshCw className="h-4 w-4" />
             Rotate now
           </Button>
@@ -1083,7 +1099,7 @@ export function MembersPanel({
           </p>
           <div className="flex flex-wrap gap-2">
             <div className="inline-flex items-center gap-1">
-              <Button variant="secondary" disabled={busy || isOffline} onClick={handleRotateEpoch}>
+              <Button variant="secondary" disabled={busy || isOffline} onClick={() => void handleRotateEpoch()}>
                 <RefreshCw className="h-4 w-4" />
                 Rotate Space Key epoch
               </Button>

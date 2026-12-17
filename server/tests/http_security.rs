@@ -750,6 +750,14 @@ async fn c3_removing_circle_member_deletes_their_circle_envelopes() {
         n, 0,
         "envelopes really deleted (PG16 RLS used to make this a no-op)"
     );
+    // M-6: Bob held this circle's key, so the circle now needs a rotation.
+    let flagged: bool =
+        sqlx::query_scalar("SELECT rotation_required_since IS NOT NULL FROM circles WHERE id = $1")
+            .bind(s.restricted_circle)
+            .fetch_one(&c.admin)
+            .await
+            .unwrap();
+    assert!(flagged, "circle flagged for rotation");
 }
 
 #[tokio::test]
@@ -1604,4 +1612,136 @@ async fn h10_m7_nullable_fields_clear_and_bad_references_are_not_500() {
             .await
             .unwrap();
     assert_eq!(custodian, None);
+}
+
+// ---------------------------------------------------------------- M6
+
+async fn rotation_flags(c: &Ctx, s: &Space) -> (Value, Value) {
+    let (st, _, space) = send(
+        &c.app,
+        Method::GET,
+        &format!("/api/v1/spaces/{}", s.id),
+        Some(&s.alice_cookie),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{space}");
+    let (st, _, circles) = send(
+        &c.app,
+        Method::GET,
+        &format!("/api/v1/spaces/{}/circles", s.id),
+        Some(&s.alice_cookie),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{circles}");
+    let circle = circles
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == json!(s.restricted_circle))
+        .cloned()
+        .unwrap();
+    (
+        space["rotation_required_since"].clone(),
+        circle["rotation_required_since"].clone(),
+    )
+}
+
+#[tokio::test]
+async fn m6_removal_flags_rotation_until_each_key_is_rotated() {
+    let c = ctx_or_skip!(ctx().await);
+    let s = two_member_space(&c).await;
+    // Bob holds the space key and the restricted circle's key.
+    join_circle(&c.admin, s.id, s.restricted_circle, s.bob_mem).await;
+    space_envelope(&c.admin, s.id, 1, s.alice_mem).await;
+    space_envelope(&c.admin, s.id, 1, s.bob_mem).await;
+    for recipient in [s.alice_mem, s.bob_mem] {
+        sqlx::query(
+            "INSERT INTO key_envelopes (space_id, scope_type, scope_id, key_epoch, recipient_membership_id, wrapped_key, wrapped_by_membership_id, signature) VALUES ($1, 'circle', $2, 1, $3, $4, $5, $6)",
+        )
+        .bind(s.id)
+        .bind(s.restricted_circle)
+        .bind(recipient)
+        .bind(vec![1u8; 120])
+        .bind(s.alice_mem)
+        .bind(vec![2u8; 64])
+        .execute(&c.admin)
+        .await
+        .unwrap();
+    }
+    let (space_flag, circle_flag) = rotation_flags(&c, &s).await;
+    assert!(space_flag.is_null() && circle_flag.is_null());
+
+    let (st, _, body) = send(
+        &c.app,
+        Method::DELETE,
+        &format!("/api/v1/spaces/{}/memberships/{}", s.id, s.bob_mem),
+        Some(&s.alice_cookie),
+        None,
+        &[],
+    )
+    .await;
+    assert!(st.is_success(), "{st} {body}");
+    let (space_flag, circle_flag) = rotation_flags(&c, &s).await;
+    assert!(space_flag.is_string(), "space flagged: {space_flag}");
+    assert!(circle_flag.is_string(), "circle flagged: {circle_flag}");
+
+    // Rotating the space key clears only the space flag.
+    let (st, _, body) = send(
+        &c.app,
+        Method::POST,
+        &format!("/api/v1/spaces/{}/keys/rotate", s.id),
+        Some(&s.alice_cookie),
+        Some(json!({
+            "scope_type": "space", "scope_id": s.id, "expected_current_epoch": 1,
+            "envelopes": [envelope("space", s.id, 2, s.alice_mem)],
+        })),
+        &[],
+    )
+    .await;
+    assert!(st.is_success(), "{st} {body}");
+    let (space_flag, circle_flag) = rotation_flags(&c, &s).await;
+    assert!(space_flag.is_null(), "space flag cleared: {space_flag}");
+    assert!(
+        circle_flag.is_string(),
+        "circle still flagged: {circle_flag}"
+    );
+
+    let (st, _, body) = send(
+        &c.app,
+        Method::POST,
+        &format!("/api/v1/spaces/{}/keys/rotate", s.id),
+        Some(&s.alice_cookie),
+        Some(json!({
+            "scope_type": "circle", "scope_id": s.restricted_circle, "expected_current_epoch": 1,
+            "envelopes": [envelope("circle", s.restricted_circle, 2, s.alice_mem)],
+        })),
+        &[],
+    )
+    .await;
+    assert!(st.is_success(), "{st} {body}");
+    let (_, circle_flag) = rotation_flags(&c, &s).await;
+    assert!(circle_flag.is_null(), "circle flag cleared: {circle_flag}");
+}
+
+#[tokio::test]
+async fn m6_rejecting_a_member_without_keys_needs_no_rotation() {
+    let c = ctx_or_skip!(ctx().await);
+    let s = two_member_space(&c).await;
+    // Bob never received an envelope (e.g. a join request that was never approved).
+    let (st, _, body) = send(
+        &c.app,
+        Method::DELETE,
+        &format!("/api/v1/spaces/{}/memberships/{}", s.id, s.bob_mem),
+        Some(&s.alice_cookie),
+        None,
+        &[],
+    )
+    .await;
+    assert!(st.is_success(), "{st} {body}");
+    let (space_flag, circle_flag) = rotation_flags(&c, &s).await;
+    assert!(space_flag.is_null() && circle_flag.is_null());
 }

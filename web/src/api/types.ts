@@ -72,6 +72,8 @@ export interface SpaceSummaryDto {
   alias_ct_b64: string | null;
   pending_approval_count: number;
   active_steward_count: number;
+  /** M-6: set when someone who held the space key lost access; cleared by rotation. */
+  rotation_required_since?: string | null;
 }
 
 export interface CreateInviteResponse {
@@ -472,6 +474,8 @@ export interface CircleDto {
   is_member: boolean;
   is_steward: boolean;
   created_at: string;
+  /** M-6: set when someone who held this circle's key lost access; cleared by rotation. */
+  rotation_required_since?: string | null;
 }
 
 export interface CircleMemberDto {

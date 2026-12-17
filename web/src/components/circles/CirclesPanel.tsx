@@ -65,7 +65,8 @@ export function CirclesPanel({
   const { identity, unwrapSpaceEnvelopesForSteward, checkMemberKeys } = useVault();
   const qc = useQueryClient();
   const isSteward = space.role === "steward";
-  // H-8: circles whose roster shrank since the last rotation.
+  // H-8: circles whose roster shrank since the last rotation (M-6: the server's
+  // rotation_required_since keeps this across reloads and for every steward).
   const [rotationDueCircles, setRotationDueCircles] = useState<Set<string>>(new Set());
 
   const [name, setName] = useState("");
@@ -691,13 +692,13 @@ export function CirclesPanel({
                     {(isSteward || c.is_steward) && hasCircleKey && (
                       <Button
                         variant="ghost"
-                        className={`px-2 py-1 text-xs ${rotationDueCircles.has(c.id) ? "text-syz-amberInk" : ""}`}
+                        className={`px-2 py-1 text-xs ${rotationDueCircles.has(c.id) || c.rotation_required_since ? "text-syz-amberInk" : ""}`}
                         disabled={busy || isOffline}
                         onClick={() => void handleRotateCircleKey(c.id, c.current_key_epoch)}
                         aria-label={`Rotate key for ${displayName}`}
                       >
                         <RefreshCw className="h-3.5 w-3.5" />
-                        {rotationDueCircles.has(c.id) ? "Rotate key now" : "Rotate key"}
+                        {rotationDueCircles.has(c.id) || c.rotation_required_since ? "Rotate key now" : "Rotate key"}
                       </Button>
                     )}
                     {isSteward && (

@@ -39,6 +39,8 @@ pub struct CircleDto {
     pub is_member: bool,
     pub is_steward: bool,
     pub created_at: DateTime<Utc>,
+    /// M-6: set when someone who held this circle's key lost access; cleared by rotation.
+    pub rotation_required_since: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -117,6 +119,7 @@ pub async fn list_circles(
         bool,
         bool,
         DateTime<Utc>,
+        Option<DateTime<Utc>>,
     )> = sqlx::query_as(
         r#"
         SELECT c.id, c.parent_circle_id, c.kind, c.is_restricted, c.current_key_epoch,
@@ -124,7 +127,7 @@ pub async fn list_circles(
                (SELECT COUNT(*) FROM circle_memberships cm WHERE cm.circle_id = c.id),
                EXISTS (SELECT 1 FROM circle_memberships cm WHERE cm.circle_id = c.id AND cm.membership_id = $2),
                EXISTS (SELECT 1 FROM circle_memberships cm WHERE cm.circle_id = c.id AND cm.membership_id = $2 AND cm.is_steward = true),
-               c.created_at
+               c.created_at, c.rotation_required_since
         FROM circles c
         WHERE c.space_id = $1
         ORDER BY c.kind ASC, c.created_at ASC
@@ -152,6 +155,7 @@ pub async fn list_circles(
                     is_member,
                     is_steward,
                     created_at,
+                    rotation_required_since,
                 )| CircleDto {
                     id,
                     space_id,
@@ -166,6 +170,7 @@ pub async fn list_circles(
                     is_member,
                     is_steward,
                     created_at,
+                    rotation_required_since,
                 },
             )
             .collect(),
@@ -303,6 +308,7 @@ pub async fn create_circle(
             is_member: true,
             is_steward: true,
             created_at,
+            rotation_required_since: None,
         }),
     ))
 }
