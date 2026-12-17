@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
-    db::{begin_space_tx, begin_space_write_tx, ensure_current_epoch, record_activity, AppState},
+    db::{begin_space_tx, begin_space_write_tx, ensure_writable_epoch, record_activity, AppState},
     domain::{
         graph::{lock_space_graph, recompute_space_readiness},
         validate::{
@@ -21,7 +21,7 @@ use crate::{
     middleware::auth::AuthSession,
     models::{decode_b64, encode_b64, CircleKind, KeyEnvelopeInput, ScopeType, VisibilityTier},
     rbac::{require_permission, Permission},
-    routes::goals::{expected_scope_epoch, fetch_goal_dto},
+    routes::goals::{ensure_writable_scope, fetch_goal_dto},
 };
 
 #[derive(Debug, Serialize)]
@@ -194,7 +194,16 @@ pub async fn create_circle(
         }
         ScopeType::Circle
     } else {
-        ensure_current_epoch(me.current_space_epoch, req.key_epoch)?;
+        ensure_writable_epoch(
+            &mut tx,
+            space_id,
+            ScopeType::Space,
+            space_id,
+            me.current_space_epoch,
+            req.key_epoch,
+            1,
+        )
+        .await?;
         ScopeType::Space
     };
 
@@ -450,15 +459,16 @@ pub async fn change_goal_visibility(
     if let (VisibilityTier::Space, Some(cid)) = (req.visibility, req.circle_id) {
         ensure_circles_visible(&mut tx, space_id, &[cid]).await?;
     }
-    let expected_ep = expected_scope_epoch(
+    ensure_writable_scope(
         &mut tx,
         space_id,
         me.current_space_epoch,
         req.visibility,
         req.circle_id,
+        req.key_epoch,
+        1 + req.methods.len() as i64 + req.local_resources.len() as i64,
     )
     .await?;
-    ensure_current_epoch(expected_ep, req.key_epoch)?;
 
     let (p_scope, p_scope_id) = if req.visibility == VisibilityTier::Space {
         (ScopeType::Space, space_id)

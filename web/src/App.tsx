@@ -5,8 +5,14 @@ import { AuthScreen } from "./components/auth/AuthScreen.tsx";
 import { SpacesHome } from "./components/spaces/SpacesHome.tsx";
 import { SpaceShell } from "./components/spaces/SpaceShell.tsx";
 import { ErrorBoundary } from "./components/ui/ErrorBoundary.tsx";
+import { PwaUpdateBanner } from "./components/ui/PwaUpdateBanner.tsx";
 import { SyzLogo } from "./components/ui/SyzLogo.tsx";
-import { PENDING_INVITE_KEY, VaultProvider, useVault } from "./crypto/session.tsx";
+import {
+  PENDING_INVITE_KEY,
+  VaultProvider,
+  parseInviteInput,
+  useVault,
+} from "./crypto/session.tsx";
 import { applyTheme, readInitialTheme, type SyzTheme } from "./lib/theme.ts";
 
 const queryClient = new QueryClient({
@@ -23,28 +29,29 @@ function parseRoute(pathname: string): { activeSpaceId: string | null } {
   return { activeSpaceId: spaceMatch?.[1] ?? null };
 }
 
-const INVITE_TOKEN_RE = /^[A-Za-z0-9_-]{16,128}$/;
-
 /**
- * M-8: invite links carry the token in the fragment (`/join/#token`, never sent to the
- * server). Legacy `/join/<token>` links still work. The token is moved into tab-scoped
- * sessionStorage (survives the sign-up reload, not the tab) and the address bar and
- * history entry are scrubbed immediately.
+ * M-8 / C-1 step 1: invite links carry the token (and inviter signing-key fingerprint)
+ * in the fragment (`/join/#<token>.<fingerprint>`, never sent to the server). Legacy
+ * `/join/#<token>` and `/join/<token>` links still work. The fragment is moved into
+ * tab-scoped sessionStorage and the address bar and history entry are scrubbed immediately.
  */
 function captureInviteToken(): string | null {
-  let token: string | null = null;
+  let raw: string | null = null;
   const { pathname, hash } = window.location;
   if (pathname === "/join" || pathname.startsWith("/join/")) {
-    token = hash.replace(/^#/, "") || pathname.match(/^\/join\/([^/?#]+)/)?.[1] || null;
+    raw = hash.replace(/^#/, "") || pathname.match(/^\/join\/([^/?#]+)/)?.[1] || null;
     window.history.replaceState(null, "", "/");
   }
   try {
-    if (token) window.sessionStorage.setItem(PENDING_INVITE_KEY, token);
-    else token = window.sessionStorage.getItem(PENDING_INVITE_KEY);
+    if (raw) window.sessionStorage.setItem(PENDING_INVITE_KEY, raw);
+    else raw = window.sessionStorage.getItem(PENDING_INVITE_KEY);
   } catch {
     // Storage unavailable; keep the in-memory token only
   }
-  return token && INVITE_TOKEN_RE.test(token) ? token : null;
+  if (!raw) return null;
+  const parsed = parseInviteInput(raw);
+  if (!parsed) return null;
+  return parsed.inviterFingerprint ? `${parsed.token}.${parsed.inviterFingerprint}` : parsed.token;
 }
 
 function AppRouter() {
@@ -129,6 +136,7 @@ export function App() {
         <VaultProvider>
           <ErrorBoundary title="Syz encountered a display error">
             <AppRouter />
+            <PwaUpdateBanner />
           </ErrorBoundary>
         </VaultProvider>
       </Tooltip.Provider>

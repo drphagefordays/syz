@@ -11,8 +11,8 @@ use uuid::Uuid;
 
 use crate::{
     db::{
-        begin_space_tx, begin_space_write_tx, begin_user_tx, ensure_current_epoch, record_activity,
-        required_steward_quorum, AppState,
+        begin_space_tx, begin_space_write_tx, begin_user_tx, ensure_writable_epoch,
+        record_activity, required_steward_quorum, AppState,
     },
     domain::validate::ensure_circles_visible,
     error::{ApiError, ApiResult},
@@ -80,7 +80,16 @@ pub async fn create_invite(
 ) -> ApiResult<(StatusCode, Json<CreateInviteResponse>)> {
     let (mut tx, me) = begin_space_write_tx(&state.pool, session.user_id, space_id).await?;
     require_permission(me.role, Permission::ManageInvites)?;
-    ensure_current_epoch(me.current_space_epoch, req.key_epoch)?;
+    ensure_writable_epoch(
+        &mut tx,
+        space_id,
+        crate::models::ScopeType::Space,
+        space_id,
+        me.current_space_epoch,
+        req.key_epoch,
+        1,
+    )
+    .await?;
 
     let ttl = req.ttl_hours.clamp(1, 24 * 30);
     let label_ct = decode_b64(&req.label_ct_b64, "label_ct_b64")?;

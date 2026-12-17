@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
-    db::{begin_space_tx, begin_space_write_tx, ensure_current_epoch, record_activity, AppState},
+    db::{begin_space_tx, begin_space_write_tx, ensure_writable_epoch, record_activity, AppState},
     domain::{
         graph::{ensure_no_cycle, lock_space_graph, recompute_space_readiness},
         validate::{double_option, ensure_active_memberships},
@@ -229,7 +229,16 @@ pub async fn create_resource(
         .await?;
         (ScopeType::Circle, cid, ep)
     };
-    ensure_current_epoch(expected_ep, req.key_epoch)?;
+    ensure_writable_epoch(
+        &mut tx,
+        space_id,
+        payload_scope,
+        payload_scope_id,
+        expected_ep,
+        req.key_epoch,
+        1,
+    )
+    .await?;
     let payload_ct = decode_b64(&req.payload_ct_b64, "payload_ct_b64")?;
 
     sqlx::query(
@@ -334,7 +343,16 @@ pub async fn update_resource(
             )
             .await?
         };
-        ensure_current_epoch(expected_ep, ep)?;
+        ensure_writable_epoch(
+            &mut tx,
+            space_id,
+            p_scope,
+            p_scope_id,
+            expected_ep,
+            ep,
+            1,
+        )
+        .await?;
         let ct = decode_b64(ct_b64, "payload_ct_b64")?;
         sqlx::query(
             "UPDATE resources SET payload_ct = $1, key_epoch = $2 WHERE id = $3 AND space_id = $4",
@@ -390,7 +408,16 @@ pub async fn share_resource(
 ) -> ApiResult<StatusCode> {
     let (mut tx, me) = begin_space_write_tx(&state.pool, session.user_id, space_id).await?;
     require_permission(me.role, Permission::EditGraph)?;
-    ensure_current_epoch(me.current_space_epoch, req.key_epoch)?;
+    ensure_writable_epoch(
+        &mut tx,
+        space_id,
+        ScopeType::Space,
+        space_id,
+        me.current_space_epoch,
+        req.key_epoch,
+        1,
+    )
+    .await?;
     let ct = decode_b64(&req.payload_ct_b64, "payload_ct_b64")?;
 
     // L5: a missing/invisible resource is 404, not a version conflict.
@@ -512,7 +539,16 @@ pub async fn promote_to_goal(
         };
         (tier, Some(p_scope_id), ep)
     };
-    ensure_current_epoch(expected_ep, req.key_epoch)?;
+    ensure_writable_epoch(
+        &mut tx,
+        space_id,
+        p_scope,
+        p_scope_id,
+        expected_ep,
+        req.key_epoch,
+        1,
+    )
+    .await?;
     let goal_ct = decode_b64(&req.goal_payload_ct_b64, "goal_payload_ct_b64")?;
 
     sqlx::query(

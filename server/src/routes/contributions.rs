@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
-    db::{begin_space_tx, begin_space_write_tx, ensure_current_epoch, record_activity, AppState},
+    db::{begin_space_tx, begin_space_write_tx, record_activity, AppState},
     domain::validate::double_option,
     error::{ApiError, ApiResult},
     middleware::auth::AuthSession,
@@ -15,7 +15,7 @@ use crate::{
         decode_b64, encode_b64, ContributionStatus, MethodStatus, ResourceKind, ResourceStatus,
     },
     rbac::{require_permission, Permission},
-    routes::goals::{expected_scope_epoch, fetch_goal_dto},
+    routes::goals::{ensure_writable_scope, fetch_goal_dto},
 };
 
 #[derive(Serialize)]
@@ -203,15 +203,16 @@ pub async fn upsert_contribution(
                 ApiError::BadRequest("key_epoch required for note_ct".to_string())
             })?;
             let goal = fetch_goal_dto(&mut tx, space_id, goal_id).await?;
-            let expected_ep = expected_scope_epoch(
+            ensure_writable_scope(
                 &mut tx,
                 space_id,
                 me.current_space_epoch,
                 goal.visibility,
                 goal.circle_id,
+                ep,
+                1,
             )
             .await?;
-            ensure_current_epoch(expected_ep, ep)?;
             (true, Some(ep), Some(decode_b64(ct_b64, "note_ct_b64")?))
         }
         Some(None) => (true, None, None),

@@ -200,7 +200,7 @@ describe("H-6 / H-7 / M-4 identity backups v2", () => {
     const other = await generateIdentityKeyPair();
     const { raw } = await generateRecoveryKey();
     const blob = await exportIdentityBackup(id, raw, "recovery", { userId: USER_A });
-    expect(describeIdentityBackup(blob)).toEqual({ version: 2, kdf: "hkdf", iterations: null });
+    expect(describeIdentityBackup(blob)).toEqual({ version: 3, kdf: "hkdf", iterations: null });
 
     // Another account cannot adopt this blob (AAD binds user id)
     await expectCryptoError(() => importIdentityBackup(blob, raw, "recovery", { userId: USER_B }), "DECRYPTION_FAILED");
@@ -234,7 +234,7 @@ describe("H-6 / H-7 / M-4 identity backups v2", () => {
     const composed = "caf\u00e9-garden-shed";
     const decomposed = "cafe\u0301-garden-shed";
     const blob = await exportIdentityBackup(id, composed, "passphrase", { userId: USER_A });
-    expect(describeIdentityBackup(blob)).toEqual({ version: 2, kdf: "pbkdf2", iterations: PBKDF2_ITERATIONS });
+    expect(describeIdentityBackup(blob)).toEqual({ version: 3, kdf: "pbkdf2", iterations: PBKDF2_ITERATIONS });
     expect(PBKDF2_ITERATIONS).toBeGreaterThanOrEqual(600_000);
     const restored = await importIdentityBackup(blob, decomposed, "passphrase", { userId: USER_A });
     expect(restored.sigPubSpki).toEqual(id.sigPubSpki);
@@ -447,7 +447,7 @@ describe("M-6 space recovery bundle validation", () => {
       ],
       raw
     );
-    expect(bundle[0]).toBe(2);
+    expect(bundle[0]).toBe(3);
     expect(await importSpaceRecoveryBundle(SPACE_A, bundle, raw)).toHaveLength(2);
     await expectCryptoError(() => importSpaceRecoveryBundle(SPACE_A, bundle, randomBytes(32)), "DECRYPTION_FAILED");
     await expectCryptoError(

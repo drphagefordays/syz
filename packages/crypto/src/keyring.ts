@@ -224,14 +224,50 @@ interface SpaceRecoveryPayload {
 
 /** Legacy (read-only): `|` AAD, no header binding. */
 const RECOVERY_BUNDLE_V1 = 1;
-/** Current: framed AAD binding the space, suite and header. */
+/** Legacy (read-only): framed AAD, JSON raw keys encrypted under AES-GCM. */
 const RECOVERY_BUNDLE_V2 = 2;
+/** Current (M-4): wraps each scope key directly via WebCrypto wrapKey("raw")/unwrapKey. */
+const RECOVERY_BUNDLE_V3 = 3;
 const SALT_BYTES = 32;
 const IV_BYTES = 12;
 const MAX_BUNDLE_ENTRIES = 10_000;
 
+interface SpaceRecoveryEntryV3 {
+  scopeType: ScopeType;
+  scopeId: string;
+  keyEpoch: number;
+  ivB64: string;
+  wrappedKeyB64: string;
+}
+
+interface SpaceRecoveryPayloadV3 {
+  v: 3;
+  cipherSuite: typeof CIPHER_SUITE_V1;
+  spaceId: string;
+  exportedAt: string;
+  entries: SpaceRecoveryEntryV3[];
+}
+
 function bundleAadV2(spaceId: string, header: Uint8Array): Uint8Array {
   return encodeFields(["syz-v2-space-recovery", spaceId, CIPHER_SUITE_V1, header]);
+}
+
+function bundleEntryAadV3(
+  spaceId: string,
+  header: Uint8Array,
+  scopeType: ScopeType,
+  scopeId: string,
+  keyEpoch: number
+): Uint8Array {
+  return encodeFields([
+    "syz-v3-space-recovery-entry",
+    spaceId,
+    CIPHER_SUITE_V1,
+    header,
+    scopeType,
+    scopeId,
+    keyEpoch,
+  ]);
 }
 
 export async function exportSpaceRecoveryBundle(
@@ -245,57 +281,65 @@ export async function exportSpaceRecoveryBundle(
   recoveryKeyRaw: Uint8Array
 ): Promise<Uint8Array> {
   if (!spaceId) throw new SyzCryptoError("INVALID_INPUT", "Recovery bundle needs a space id");
+  if (extractableKeys.length > MAX_BUNDLE_ENTRIES) {
+    throw new SyzCryptoError("INVALID_INPUT", "Too many keys in recovery bundle");
+  }
   const subtle = getSubtle();
-  const entries: SpaceRecoveryEntry[] = [];
+  const salt = randomBytes(SALT_BYTES);
+  const header = new Uint8Array(1 + SALT_BYTES);
+  header[0] = RECOVERY_BUNDLE_V3;
+  header.set(salt, 1);
+  const kek = await deriveKekFromHkdf(recoveryKeyRaw, salt, "syz-v3-space-recovery");
+
+  const seen = new Set<string>();
+  const entries: SpaceRecoveryEntryV3[] = [];
   for (const item of extractableKeys) {
-    const raw = new Uint8Array(await subtle.exportKey("raw", item.key));
+    if (
+      (item.scopeType !== "space" && item.scopeType !== "circle") ||
+      !item.scopeId ||
+      (item.scopeType === "space" && item.scopeId !== spaceId) ||
+      !Number.isSafeInteger(item.keyEpoch) ||
+      item.keyEpoch < 1
+    ) {
+      throw new SyzCryptoError("INVALID_FORMAT", "Malformed recovery bundle entry");
+    }
+    const id = `${item.scopeType}:${item.scopeId}:${item.keyEpoch}`;
+    if (seen.has(id)) {
+      throw new SyzCryptoError("INVALID_FORMAT", `Duplicate recovery bundle entry ${id}`);
+    }
+    seen.add(id);
+    const iv = randomBytes(IV_BYTES);
+    const wrapped = new Uint8Array(
+      await subtle.wrapKey("raw", item.key, kek, {
+        name: "AES-GCM",
+        iv: toArrayBuffer(iv),
+        additionalData: toArrayBuffer(
+          bundleEntryAadV3(spaceId, header, item.scopeType, item.scopeId, item.keyEpoch)
+        ),
+        tagLength: 128,
+      })
+    );
     entries.push({
       scopeType: item.scopeType,
       scopeId: item.scopeId,
       keyEpoch: item.keyEpoch,
-      rawKeyB64: toBase64(raw),
+      ivB64: toBase64(iv),
+      wrappedKeyB64: toBase64(wrapped),
     });
-    raw.fill(0);
   }
-  validateBundleEntries(spaceId, entries);
 
-  const payload: SpaceRecoveryPayload = {
-    v: 2,
+  const payload: SpaceRecoveryPayloadV3 = {
+    v: 3,
     cipherSuite: CIPHER_SUITE_V1,
     spaceId,
     exportedAt: new Date().toISOString(),
     entries,
   };
-
-  const salt = randomBytes(SALT_BYTES);
-  const iv = randomBytes(IV_BYTES);
-  const header = new Uint8Array(1 + SALT_BYTES);
-  header[0] = RECOVERY_BUNDLE_V2;
-  header.set(salt, 1);
-  const kek = await deriveKekFromHkdf(recoveryKeyRaw, salt, "syz-v2-space-recovery");
-  const padded = padPayload(utf8Encode(JSON.stringify(payload)));
-
-  try {
-    const ct = new Uint8Array(
-      await subtle.encrypt(
-        {
-          name: "AES-GCM",
-          iv: toArrayBuffer(iv),
-          additionalData: toArrayBuffer(bundleAadV2(spaceId, header)),
-          tagLength: 128,
-        },
-        kek,
-        toArrayBuffer(padded)
-      )
-    );
-    const out = new Uint8Array(header.byteLength + IV_BYTES + ct.byteLength);
-    out.set(header, 0);
-    out.set(iv, header.byteLength);
-    out.set(ct, header.byteLength + IV_BYTES);
-    return out;
-  } finally {
-    padded.fill(0);
-  }
+  const body = utf8Encode(JSON.stringify(payload));
+  const out = new Uint8Array(header.byteLength + body.byteLength);
+  out.set(header, 0);
+  out.set(body, header.byteLength);
+  return out;
 }
 
 function validateBundleEntries(spaceId: string, entries: unknown): asserts entries is SpaceRecoveryEntry[] {
@@ -336,6 +380,106 @@ export async function importSpaceRecoveryBundle(
   { scopeType: ScopeType; scopeId: string; keyEpoch: number; key: CryptoKey }[]
 > {
   const version = blob[0];
+  if (version === RECOVERY_BUNDLE_V3) {
+    if (blob.byteLength < 1 + SALT_BYTES + 2) {
+      throw new SyzCryptoError("INVALID_FORMAT", "Unsupported or truncated space recovery bundle");
+    }
+    const header = blob.subarray(0, 1 + SALT_BYTES);
+    const salt = blob.subarray(1, 1 + SALT_BYTES);
+    const kek = await deriveKekFromHkdf(recoveryKeyRaw, salt, "syz-v3-space-recovery");
+    let parsed: SpaceRecoveryPayloadV3;
+    try {
+      parsed = JSON.parse(utf8Decode(blob.subarray(1 + SALT_BYTES))) as SpaceRecoveryPayloadV3;
+    } catch (cause) {
+      throw new SyzCryptoError("INVALID_FORMAT", "Space recovery bundle is not valid JSON", {
+        cause,
+      });
+    }
+    if (
+      !parsed ||
+      typeof parsed !== "object" ||
+      parsed.v !== 3 ||
+      parsed.cipherSuite !== CIPHER_SUITE_V1 ||
+      !Array.isArray(parsed.entries) ||
+      parsed.entries.length > MAX_BUNDLE_ENTRIES
+    ) {
+      throw new SyzCryptoError("INVALID_FORMAT", "Space recovery bundle mismatch");
+    }
+    if (parsed.spaceId !== spaceId) {
+      throw new SyzCryptoError("DECRYPTION_FAILED", "Space recovery bundle belongs to another space");
+    }
+    const subtle = getSubtle();
+    const seen = new Set<string>();
+    const results: {
+      scopeType: ScopeType;
+      scopeId: string;
+      keyEpoch: number;
+      key: CryptoKey;
+    }[] = [];
+    for (const entry of parsed.entries) {
+      if (
+        !entry ||
+        typeof entry !== "object" ||
+        (entry.scopeType !== "space" && entry.scopeType !== "circle") ||
+        typeof entry.scopeId !== "string" ||
+        entry.scopeId.length === 0 ||
+        (entry.scopeType === "space" && entry.scopeId !== spaceId) ||
+        typeof entry.keyEpoch !== "number" ||
+        !Number.isSafeInteger(entry.keyEpoch) ||
+        entry.keyEpoch < 1 ||
+        typeof entry.ivB64 !== "string" ||
+        typeof entry.wrappedKeyB64 !== "string"
+      ) {
+        throw new SyzCryptoError("INVALID_FORMAT", "Malformed recovery bundle entry");
+      }
+      const id = `${entry.scopeType}:${entry.scopeId}:${entry.keyEpoch}`;
+      if (seen.has(id)) {
+        throw new SyzCryptoError("INVALID_FORMAT", `Duplicate recovery bundle entry ${id}`);
+      }
+      seen.add(id);
+      let iv: Uint8Array;
+      let wrapped: Uint8Array;
+      try {
+        iv = fromBase64(entry.ivB64);
+        wrapped = fromBase64(entry.wrappedKeyB64);
+      } catch (cause) {
+        throw new SyzCryptoError("INVALID_FORMAT", "Recovery bundle key is not base64", { cause });
+      }
+      if (iv.byteLength !== IV_BYTES || wrapped.byteLength !== 48) {
+        throw new SyzCryptoError("INVALID_FORMAT", "Malformed wrapped key in recovery bundle");
+      }
+      let key: CryptoKey;
+      try {
+        key = await subtle.unwrapKey(
+          "raw",
+          toArrayBuffer(wrapped),
+          kek,
+          {
+            name: "AES-GCM",
+            iv: toArrayBuffer(iv),
+            additionalData: toArrayBuffer(
+              bundleEntryAadV3(spaceId, header, entry.scopeType, entry.scopeId, entry.keyEpoch)
+            ),
+            tagLength: 128,
+          },
+          { name: "AES-GCM", length: 256 },
+          options?.extractable ?? false,
+          ["encrypt", "decrypt"]
+        );
+      } catch (cause) {
+        throw new SyzCryptoError("DECRYPTION_FAILED", "Failed to decrypt space recovery bundle", {
+          cause,
+        });
+      }
+      results.push({
+        scopeType: entry.scopeType,
+        scopeId: entry.scopeId,
+        keyEpoch: entry.keyEpoch,
+        key,
+      });
+    }
+    return results;
+  }
   if (
     blob.byteLength < 1 + SALT_BYTES + IV_BYTES + 16 ||
     (version !== RECOVERY_BUNDLE_V1 && version !== RECOVERY_BUNDLE_V2)

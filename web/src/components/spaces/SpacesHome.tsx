@@ -25,7 +25,7 @@ import {
 import { useEffect, useMemo, useState, type FormEvent } from "react";
 import { api } from "../../api/client.ts";
 import type { DecryptedSpacePayload, SpaceSummaryDto } from "../../api/types.ts";
-import { PENDING_INVITE_KEY, useVault } from "../../crypto/session.tsx";
+import { PENDING_INVITE_KEY, parseInviteInput, useVault } from "../../crypto/session.tsx";
 import { copyToClipboard } from "../../lib/clipboard.ts";
 import { SYZ_GLOSSARY } from "../../lib/glossary.ts";
 import type { SyzTheme } from "../../lib/theme.ts";
@@ -50,6 +50,7 @@ export function SpacesHome({
     readCachedSpacesList,
     lockVault,
     signOut,
+    pinInviterFingerprint,
   } = useVault();
   const qc = useQueryClient();
 
@@ -254,11 +255,12 @@ export function SpacesHome({
     setError(null);
     setBusy(true);
     try {
-      const trimmed = inviteInput.trim();
-      // Accepts a full link (`/join/#token`, legacy `/join/token`) or a bare token.
-      const match = trimmed.match(/\/join\/?#?([^/?#\s]+)/);
-      const token = match?.[1] ?? trimmed.replace(/^#/, "");
-      await api.invites.claim(token);
+      const parsed = parseInviteInput(inviteInput);
+      const token = parsed?.token ?? inviteInput.trim().replace(/^#/, "");
+      const claimed = await api.invites.claim(token);
+      if (parsed?.inviterFingerprint) {
+        await pinInviterFingerprint(claimed.space_id, parsed.inviterFingerprint);
+      }
       setInviteInput("");
       try {
         window.sessionStorage.removeItem(PENDING_INVITE_KEY);

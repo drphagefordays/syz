@@ -1689,6 +1689,25 @@ async fn m6_removal_flags_rotation_until_each_key_is_rotated() {
     assert!(space_flag.is_string(), "space flagged: {space_flag}");
     assert!(circle_flag.is_string(), "circle flagged: {circle_flag}");
 
+    // M-6 enforced: writes at the old epoch are refused with 409 KEY_ROTATION_REQUIRED
+    // while rotation_required_since is set.
+    let (st, _, blocked) = send(
+        &c.app,
+        Method::POST,
+        &format!("/api/v1/spaces/{}/goals", s.id),
+        Some(&s.alice_cookie),
+        Some(json!({
+            "visibility": "space",
+            "urgency": "normal",
+            "key_epoch": 1,
+            "payload_ct_b64": ct(),
+        })),
+        &[],
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{blocked}");
+    assert_eq!(blocked["error"]["code"], "KEY_ROTATION_REQUIRED");
+
     // Rotating the space key clears only the space flag.
     let (st, _, body) = send(
         &c.app,
@@ -1744,4 +1763,54 @@ async fn m6_rejecting_a_member_without_keys_needs_no_rotation() {
     assert!(st.is_success(), "{st} {body}");
     let (space_flag, circle_flag) = rotation_flags(&c, &s).await;
     assert!(space_flag.is_null() && circle_flag.is_null());
+}
+
+#[tokio::test]
+async fn i1_write_counter_triggers_rotation_at_2_pow_24() {
+    let c = ctx_or_skip!(ctx().await);
+    let s = two_member_space(&c).await;
+
+    sqlx::query("UPDATE spaces SET payload_write_count = 16777215 WHERE id = $1")
+        .bind(s.id)
+        .execute(&c.admin)
+        .await
+        .unwrap();
+
+    // The 2^24th write succeeds and flags rotation_required_since.
+    let (st, _, body) = send(
+        &c.app,
+        Method::POST,
+        &format!("/api/v1/spaces/{}/goals", s.id),
+        Some(&s.alice_cookie),
+        Some(json!({
+            "visibility": "space",
+            "urgency": "normal",
+            "key_epoch": 1,
+            "payload_ct_b64": ct(),
+        })),
+        &[],
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{body}");
+
+    let (space_flag, _) = rotation_flags(&c, &s).await;
+    assert!(space_flag.is_string(), "expected rotation flag at 2^24: {space_flag}");
+
+    // Subsequent writes at epoch 1 are blocked with 409 KEY_ROTATION_REQUIRED.
+    let (st, _, blocked) = send(
+        &c.app,
+        Method::POST,
+        &format!("/api/v1/spaces/{}/goals", s.id),
+        Some(&s.alice_cookie),
+        Some(json!({
+            "visibility": "space",
+            "urgency": "normal",
+            "key_epoch": 1,
+            "payload_ct_b64": ct(),
+        })),
+        &[],
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{blocked}");
+    assert_eq!(blocked["error"]["code"], "KEY_ROTATION_REQUIRED");
 }

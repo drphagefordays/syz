@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
-    db::{begin_space_tx, begin_space_write_tx, ensure_current_epoch, record_activity, AppState},
+    db::{begin_space_tx, begin_space_write_tx, ensure_writable_epoch, record_activity, AppState},
     domain::{
         graph::{
             ensure_publish_rules, ensure_publish_strict, lock_space_graph,
@@ -196,6 +196,41 @@ pub async fn expected_scope_epoch(
     ep.ok_or_else(|| ApiError::NotFound("Circle not found or inaccessible".to_string()))
 }
 
+/// Checks the target scope's epoch, enforces `rotation_required_since` (M-6), and
+/// increments its payload write counter (I-1).
+pub async fn ensure_writable_scope(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    space_id: Uuid,
+    space_epoch: i32,
+    visibility: VisibilityTier,
+    circle_id: Option<Uuid>,
+    provided_epoch: i32,
+    delta: i64,
+) -> ApiResult<()> {
+    let expected_ep =
+        expected_scope_epoch(tx, space_id, space_epoch, visibility, circle_id).await?;
+    let (scope_type, scope_id) = if visibility == VisibilityTier::Space {
+        (crate::models::ScopeType::Space, space_id)
+    } else {
+        let cid = circle_id.ok_or_else(|| {
+            ApiError::BadRequest(
+                "circle_id is required when visibility is circle or restricted".to_string(),
+            )
+        })?;
+        (crate::models::ScopeType::Circle, cid)
+    };
+    ensure_writable_epoch(
+        tx,
+        space_id,
+        scope_type,
+        scope_id,
+        expected_ep,
+        provided_epoch,
+        delta,
+    )
+    .await
+}
+
 pub async fn list_goals(
     State(state): State<AppState>,
     session: AuthSession,
@@ -245,15 +280,16 @@ pub async fn create_goal(
     if let Some(cid) = req.circle_id {
         ensure_circles_visible(&mut tx, space_id, &[cid]).await?;
     }
-    let expected_ep = expected_scope_epoch(
+    ensure_writable_scope(
         &mut tx,
         space_id,
         me.current_space_epoch,
         req.visibility,
         req.circle_id,
+        req.key_epoch,
+        1,
     )
     .await?;
-    ensure_current_epoch(expected_ep, req.key_epoch)?;
     let payload_ct = decode_b64(&req.payload_ct_b64, "payload_ct_b64")?;
 
     lock_space_graph(&mut tx, space_id).await?;
@@ -345,15 +381,16 @@ pub async fn update_goal(
         let ep = req.key_epoch.ok_or_else(|| {
             ApiError::BadRequest("key_epoch required when updating payload".to_string())
         })?;
-        let expected_ep = expected_scope_epoch(
+        ensure_writable_scope(
             &mut tx,
             space_id,
             me.current_space_epoch,
             current.visibility,
             current.circle_id,
+            ep,
+            1,
         )
         .await?;
-        ensure_current_epoch(expected_ep, ep)?;
         let ct = decode_b64(ct_b64, "payload_ct_b64")?;
         sqlx::query("UPDATE goals SET payload_ct = $1, key_epoch = $2 WHERE id = $3")
             .bind(&ct)

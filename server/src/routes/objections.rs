@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 use crate::{
     db::{
-        begin_space_tx, begin_space_write_tx, ensure_current_epoch, record_activity,
+        begin_space_tx, begin_space_write_tx, ensure_writable_epoch, record_activity,
         required_steward_quorum, AppState,
     },
     domain::{
@@ -465,7 +465,16 @@ pub async fn create_objection(
     // Payload key scope: the space key (default) or the target goal's circle key.
     let (payload_scope, payload_scope_id) = match req.payload_scope.unwrap_or(ScopeType::Space) {
         ScopeType::Space => {
-            ensure_current_epoch(me.current_space_epoch, req.key_epoch)?;
+            ensure_writable_epoch(
+                &mut tx,
+                space_id,
+                ScopeType::Space,
+                space_id,
+                me.current_space_epoch,
+                req.key_epoch,
+                1,
+            )
+            .await?;
             (ScopeType::Space, None)
         }
         ScopeType::Circle => {
@@ -476,7 +485,16 @@ pub async fn create_objection(
                 ));
             };
             let ep = circle_current_epoch(&mut tx, space_id, cid).await?;
-            ensure_current_epoch(ep, req.key_epoch)?;
+            ensure_writable_epoch(
+                &mut tx,
+                space_id,
+                ScopeType::Circle,
+                cid,
+                ep,
+                req.key_epoch,
+                1,
+            )
+            .await?;
             (ScopeType::Circle, Some(cid))
         }
     };
@@ -624,11 +642,15 @@ pub async fn update_objection(
         let ep = req.key_epoch.ok_or_else(|| {
             ApiError::BadRequest("key_epoch required for payload update".to_string())
         })?;
-        let expected = match (cur.payload_scope, cur.payload_scope_id) {
-            (ScopeType::Circle, Some(cid)) => circle_current_epoch(&mut tx, space_id, cid).await?,
-            _ => me.current_space_epoch,
+        let (s_type, s_id, expected) = match (cur.payload_scope, cur.payload_scope_id) {
+            (ScopeType::Circle, Some(cid)) => (
+                ScopeType::Circle,
+                cid,
+                circle_current_epoch(&mut tx, space_id, cid).await?,
+            ),
+            _ => (ScopeType::Space, space_id, me.current_space_epoch),
         };
-        ensure_current_epoch(expected, ep)?;
+        ensure_writable_epoch(&mut tx, space_id, s_type, s_id, expected, ep, 1).await?;
         let ct = decode_b64(ct_b64, "payload_ct_b64")?;
         sqlx::query(
             "UPDATE objections SET payload_ct = $1, key_epoch = $2, updated_at = now() WHERE id = $3 AND space_id = $4",

@@ -21,7 +21,7 @@ use crate::{
         ResourceKind, ResourceStatus, ScopeType, UrgencyLevel, VisibilityTier, CIPHER_SUITE_V1,
     },
     rbac::{require_permission, Permission},
-    routes::goals::{expected_scope_epoch, fetch_goal_dto, GoalDto},
+    routes::goals::{ensure_writable_scope, fetch_goal_dto, GoalDto},
 };
 
 #[derive(Serialize)]
@@ -466,15 +466,16 @@ pub async fn clone_batch(
                 "requested_status must be draft or active".to_string(),
             ));
         }
-        let expected_ep = expected_scope_epoch(
+        ensure_writable_scope(
             &mut tx,
             space_id,
             me.current_space_epoch,
             g.visibility,
             g.circle_id,
+            g.key_epoch,
+            1,
         )
         .await?;
-        ensure_current_epoch(expected_ep, g.key_epoch)?;
         goal_ct.push(decode_b64(&g.payload_ct_b64, "goals[].payload_ct_b64")?);
     }
 

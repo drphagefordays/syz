@@ -34,7 +34,7 @@ import type {
   MembershipStatus,
   SpaceSummaryDto,
 } from "../../api/types.ts";
-import { useVault } from "../../crypto/session.tsx";
+import { computeKeyFingerprint, useVault } from "../../crypto/session.tsx";
 import { copyToClipboard } from "../../lib/clipboard.ts";
 import { SYZ_GLOSSARY } from "../../lib/glossary.ts";
 import { Badge, Button, Card, ConfirmDialog, HelpTip, Input } from "../ui/Primitives.tsx";
@@ -58,7 +58,7 @@ export function MembersPanel({
   onSpaceDeleted: () => void;
   onRecoveryKeyExported?: () => void;
 }) {
-  const { identity, unwrapSpaceEnvelopesForSteward, checkMemberKeys } = useVault();
+  const { identity, unwrapSpaceEnvelopesForSteward, checkMemberKeys, markPinVerified } = useVault();
   const qc = useQueryClient();
   const isSteward = space.role === "steward";
   // H-8: after removing an active member the old epoch key is still in their hands;
@@ -257,7 +257,8 @@ export function MembersPanel({
         key_epoch: keyEpoch,
         label_ct_b64: toBase64(ciphertext),
       });
-      setCreatedUrl(`${window.location.origin}${res.invite_path}`);
+      const fp = identity ? await computeKeyFingerprint(identity.sigPubSpki) : null;
+      setCreatedUrl(`${window.location.origin}${res.invite_path}${fp ? `.${fp}` : ""}`);
       setInviteLabel("");
       await qc.invalidateQueries({ queryKey: ["invites", space.space_id] });
     } catch (err) {
@@ -339,6 +340,7 @@ export function MembersPanel({
       );
 
       await api.memberships.approve(space.space_id, membershipId, { envelopes });
+      await markPinVerified(space.space_id, membershipId);
       setStatusMsg(
         `Approved member with ${envelopes.length} signed epoch envelope(s). Let them know they can refresh.`
       );

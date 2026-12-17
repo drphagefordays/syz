@@ -7,6 +7,18 @@ const BASE = process.env.SYZ_URL || "http://localhost:8080";
 const BROWSER_PATH = process.env.SYZ_BROWSER_PATH || undefined;
 const OUT_DIR = path.resolve(process.env.SYZ_OUT_DIR || "test-results/audit-ux");
 
+function parseCleanupSqlArg(argv) {
+  const idx = argv.indexOf("--cleanup-sql");
+  if (idx === -1) return null;
+  const target = argv[idx + 1];
+  if (!target || target.startsWith("--")) {
+    throw new Error("--cleanup-sql requires an output file path");
+  }
+  return path.resolve(target);
+}
+
+const CLEANUP_SQL_PATH = parseCleanupSqlArg(process.argv.slice(2));
+
 const createdUserIds = [];
 const createdSpaceIds = [];
 
@@ -472,6 +484,22 @@ async function main() {
     if (state.pageErrors.length) console.log("PAGE_ERRORS=" + JSON.stringify(state.pageErrors));
     console.log("CREATED_USERS=" + JSON.stringify(createdUserIds));
     console.log("CREATED_SPACES=" + JSON.stringify(createdSpaceIds));
+    if (CLEANUP_SQL_PATH) {
+      const uuidRe = /^[0-9a-f-]{36}$/i;
+      const spaces = [...new Set(createdSpaceIds)].filter((id) => uuidRe.test(id));
+      const users = [...new Set(createdUserIds)].filter((id) => uuidRe.test(id));
+      const lines = ["BEGIN;"];
+      if (spaces.length > 0) {
+        lines.push(`DELETE FROM spaces WHERE id IN (${spaces.map((id) => `'${id}'`).join(", ")});`);
+      }
+      if (users.length > 0) {
+        lines.push(`DELETE FROM users WHERE id IN (${users.map((id) => `'${id}'`).join(", ")});`);
+      }
+      lines.push("COMMIT;", "");
+      fs.mkdirSync(path.dirname(CLEANUP_SQL_PATH), { recursive: true });
+      fs.writeFileSync(CLEANUP_SQL_PATH, lines.join("\n"), "utf8");
+      console.log("WROTE_CLEANUP_SQL=" + CLEANUP_SQL_PATH);
+    }
     await browser.close();
   }
 }

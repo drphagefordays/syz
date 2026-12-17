@@ -111,26 +111,54 @@ async function deriveWrapKey(
   recipientEncPubSpki: Uint8Array | null
 ): Promise<CryptoKey> {
   const subtle = getSubtle();
+  const salt = await subtle.digest("SHA-256", toArrayBuffer(header));
+  let info: Uint8Array;
+  if (version === ENVELOPE_V1) {
+    info = utf8Encode("syz-v1-wrap");
+  } else {
+    if (!recipientEncPubSpki) {
+      throw new SyzCryptoError("INVALID_INPUT", "v2 envelopes require the recipient public key");
+    }
+    info = encodeFields(["syz-v2-wrap", ephPubSpki, recipientEncPubSpki]);
+  }
+
+  // M-4: derive the ECDH shared secret directly into a non-extractable HKDF key when
+  // supported by the runtime so raw shared-secret bytes never enter JS memory.
+  let hkdfKey: CryptoKey | null = null;
+  if (ecdhPriv.usages.includes("deriveKey")) {
+    try {
+      hkdfKey = await subtle.deriveKey(
+        { name: "ECDH", public: ecdhPub },
+        ecdhPriv,
+        { name: "HKDF" } as AlgorithmIdentifier,
+        false,
+        ["deriveKey"]
+      );
+    } catch {
+      // Fall back to deriveBits + importKey on runtimes that reject ECDH->HKDF deriveKey.
+      hkdfKey = null;
+    }
+  }
+  if (hkdfKey) {
+    return subtle.deriveKey(
+      { name: "HKDF", hash: "SHA-256", salt, info: toArrayBuffer(info) },
+      hkdfKey,
+      { name: "AES-GCM", length: 256 },
+      false,
+      ["wrapKey", "unwrapKey"]
+    );
+  }
+
   const sharedBits = new Uint8Array(
     await subtle.deriveBits({ name: "ECDH", public: ecdhPub }, ecdhPriv, 256)
   );
   try {
-    const salt = await subtle.digest("SHA-256", toArrayBuffer(header));
-    let info: Uint8Array;
-    if (version === ENVELOPE_V1) {
-      info = utf8Encode("syz-v1-wrap");
-    } else {
-      if (!recipientEncPubSpki) {
-        throw new SyzCryptoError("INVALID_INPUT", "v2 envelopes require the recipient public key");
-      }
-      info = encodeFields(["syz-v2-wrap", ephPubSpki, recipientEncPubSpki]);
-    }
-    const hkdfKey = await subtle.importKey("raw", toArrayBuffer(sharedBits), "HKDF", false, [
+    const fallbackHkdf = await subtle.importKey("raw", toArrayBuffer(sharedBits), "HKDF", false, [
       "deriveKey",
     ]);
     return await subtle.deriveKey(
       { name: "HKDF", hash: "SHA-256", salt, info: toArrayBuffer(info) },
-      hkdfKey,
+      fallbackHkdf,
       { name: "AES-GCM", length: 256 },
       false,
       ["wrapKey", "unwrapKey"]
@@ -172,7 +200,7 @@ export async function wrapScopeKeyEnvelope(
   const ephemeral = await subtle.generateKey(
     { name: "ECDH", namedCurve: "P-256" },
     false,
-    ["deriveBits"]
+    ["deriveKey", "deriveBits"]
   );
   const ephPubSpki = new Uint8Array(await subtle.exportKey("spki", ephemeral.publicKey));
   const recipientEncPub = await importPublicEncKey(input.recipientEncPubSpki);

@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
-    db::{begin_space_tx, begin_space_write_tx, ensure_current_epoch, record_activity, AppState},
+    db::{begin_space_tx, begin_space_write_tx, record_activity, AppState},
     domain::{
         graph::{ensure_no_cycle, lock_space_graph, recompute_space_readiness},
         state_machine::validate_method_transition,
@@ -18,7 +18,7 @@ use crate::{
     middleware::auth::AuthSession,
     models::{decode_b64, encode_b64, MethodStatus, RequirementRole},
     rbac::{require_permission, Permission},
-    routes::goals::{expected_scope_epoch, fetch_goal_dto},
+    routes::goals::{ensure_writable_scope, fetch_goal_dto},
 };
 
 #[derive(Debug, Serialize)]
@@ -222,15 +222,16 @@ pub async fn create_method(
     require_permission(me.role, Permission::EditGraph)?;
 
     let goal = fetch_goal_dto(&mut tx, space_id, goal_id).await?;
-    let expected_ep = expected_scope_epoch(
+    ensure_writable_scope(
         &mut tx,
         space_id,
         me.current_space_epoch,
         goal.visibility,
         goal.circle_id,
+        req.key_epoch,
+        1,
     )
     .await?;
-    ensure_current_epoch(expected_ep, req.key_epoch)?;
     let payload_ct = decode_b64(&req.payload_ct_b64, "payload_ct_b64")?;
 
     lock_space_graph(&mut tx, space_id).await?;
@@ -350,15 +351,16 @@ pub async fn update_method(
             ApiError::BadRequest("key_epoch required for payload update".to_string())
         })?;
         let goal = fetch_goal_dto(&mut tx, space_id, goal_id).await?;
-        let expected_ep = expected_scope_epoch(
+        ensure_writable_scope(
             &mut tx,
             space_id,
             me.current_space_epoch,
             goal.visibility,
             goal.circle_id,
+            ep,
+            1,
         )
         .await?;
-        ensure_current_epoch(expected_ep, ep)?;
         let ct = decode_b64(ct_b64, "payload_ct_b64")?;
         sqlx::query("UPDATE methods SET payload_ct = $1, key_epoch = $2 WHERE id = $3")
             .bind(&ct)

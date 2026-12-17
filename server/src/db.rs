@@ -129,6 +129,35 @@ pub fn ensure_current_epoch(expected: i32, provided: i32) -> ApiResult<()> {
     Ok(())
 }
 
+/// Checks `key_epoch`, refuses writes while `rotation_required_since` is set (M-6, HTTP 409
+/// `KEY_ROTATION_REQUIRED`), and increments the scope/epoch write counter (I-1, setting
+/// `rotation_required_since` at 2^24 writes).
+pub async fn ensure_writable_epoch(
+    tx: &mut Transaction<'_, Postgres>,
+    space_id: Uuid,
+    scope_type: crate::models::ScopeType,
+    scope_id: Uuid,
+    expected: i32,
+    provided: i32,
+    delta: i64,
+) -> ApiResult<()> {
+    ensure_current_epoch(expected, provided)?;
+    let ok: bool = sqlx::query_scalar("SELECT syz_record_payload_write($1, $2, $3, $4)")
+        .bind(space_id)
+        .bind(scope_type)
+        .bind(scope_id)
+        .bind(delta.max(1))
+        .fetch_one(&mut **tx)
+        .await?;
+    if !ok {
+        return Err(ApiError::conflict(
+            "KEY_ROTATION_REQUIRED",
+            "A key rotation is required for this scope before new encrypted changes can be saved.",
+        ));
+    }
+    Ok(())
+}
+
 /// Returns LEAST(2, active_steward_count) for unified 2-steward quorum checks.
 pub async fn required_steward_quorum(
     tx: &mut Transaction<'_, Postgres>,

@@ -17,6 +17,7 @@ import {
   parseRecoveryKey,
   toArrayBuffer,
   toBase64,
+  toBase64Url,
   unwrapScopeKeyEnvelope,
   utf8Decode,
   utf8Encode,
@@ -64,10 +65,42 @@ interface PinRecord {
   enc?: string;
   sig?: string;
   firstSeenAt: number;
+  verified?: boolean;
 }
 interface TrustState {
   pins: Record<string, PinRecord>;
   hwm: Record<string, number>;
+  /** C-1 step 1: SHA-256 base64url fingerprint of the inviter's signing key from `/join/#<token>.<fp>`. */
+  inviterFingerprint?: string;
+}
+
+const INVITE_TOKEN_RE = /^[A-Za-z0-9_-]{16,128}$/;
+const INVITER_FP_RE = /^[A-Za-z0-9_-]{43}$/;
+
+/** SHA-256 base64url fingerprint of an SPKI public key (43 URL-safe chars, no padding). */
+// eslint-disable-next-line react-refresh/only-export-components
+export async function computeKeyFingerprint(spki: Uint8Array): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", toArrayBuffer(spki));
+  return toBase64Url(new Uint8Array(digest));
+}
+
+/**
+ * Parses an invite URL or token string: `/join/#<token>.<fp>`, `/join/#<token>`,
+ * legacy `/join/<token>`, `<token>.<fp>`, or bare `<token>`.
+ */
+// eslint-disable-next-line react-refresh/only-export-components
+export function parseInviteInput(
+  raw: string
+): { token: string; inviterFingerprint: string | null } | null {
+  const trimmed = raw.trim();
+  const match = trimmed.match(/\/join\/?#?([^/?#\s]+)/);
+  const body = (match?.[1] ?? trimmed.replace(/^#/, "")).trim();
+  const [tokenPart, fpPart, extra] = body.split(".");
+  if (extra !== undefined || !tokenPart || !INVITE_TOKEN_RE.test(tokenPart)) {
+    return null;
+  }
+  const inviterFingerprint = fpPart && INVITER_FP_RE.test(fpPart) ? fpPart : null;
+  return { token: tokenPart, inviterFingerprint };
 }
 
 export interface MemberKeyInput {
@@ -162,6 +195,10 @@ export interface VaultContextValue {
    * keys for them).
    */
   checkMemberKeys: (spaceId: string, members: readonly MemberKeyInput[]) => Promise<string[]>;
+  /** C-1 step 1: pins the inviter's signing-key fingerprint extracted from `/join/#<token>.<fp>`. */
+  pinInviterFingerprint: (spaceId: string, fingerprint: string) => Promise<void>;
+  /** Marks a member's pinned key as out-of-band verified (e.g. after safety-code comparison). */
+  markPinVerified: (spaceId: string, membershipId: string) => Promise<void>;
   acknowledgeRecoveryKey: () => void;
   registerPasskey: (optionalPassphrase?: string) => Promise<void>;
   loginPasskey: () => Promise<void>;
@@ -697,6 +734,7 @@ export function VaultProvider({ children }: { children: ReactNode }) {
       recipientId: string,
       trust: TrustState,
       selfSigPubB64: string,
+      signerFingerprint: string,
       reject: (reason: string, warning?: Omit<KeyWarning, "spaceId">) => void
     ): Uint8Array | null => {
       if (env.space_id !== spaceId) {
@@ -727,6 +765,30 @@ export function VaultProvider({ children }: { children: ReactNode }) {
       }
       const pin = trust.pins[env.wrapped_by_membership_id];
       if (!pin || pin.sig === undefined) {
+        // C-1 step 1: if this join arrived via `/join/#<token>.<fingerprint>`, anchor the
+        // first unseen steward signing key against the out-of-band inviter fingerprint.
+        if (trust.inviterFingerprint) {
+          if (signerFingerprint === trust.inviterFingerprint) {
+            trust.pins[env.wrapped_by_membership_id] = {
+              ...(pin ?? { firstSeenAt: Date.now() }),
+              sig: env.wrapped_by_sig_pub_b64,
+              verified: true,
+            };
+            delete trust.inviterFingerprint;
+            return fromBase64(env.wrapped_by_sig_pub_b64);
+          }
+          const hasAnchoredSteward = Object.values(trust.pins).some((p) => Boolean(p.sig));
+          if (!hasAnchoredSteward) {
+            reject("initial steward key does not match inviter fingerprint", {
+              id: `signer_key_changed:${spaceId}:${env.wrapped_by_membership_id}`,
+              kind: "signer_key_changed",
+              membershipId: env.wrapped_by_membership_id,
+              message:
+                "The steward key signing your initial space keys does not match the inviter fingerprint in your invite link. Those keys were ignored; verify safety codes with your inviter before trusting them.",
+            });
+            return null;
+          }
+        }
         trust.pins[env.wrapped_by_membership_id] = {
           ...(pin ?? { firstSeenAt: Date.now() }),
           sig: env.wrapped_by_sig_pub_b64,
@@ -815,7 +877,16 @@ export function VaultProvider({ children }: { children: ReactNode }) {
             console.warn("Rejected key envelope", env.id, reason);
             if (warning) warnings.push({ ...warning, spaceId });
           };
-          const signerKey = verifyEnvelopeTrust(env, spaceId, recipientId, trust, selfSigPubB64, reject);
+          const signerFp = await computeKeyFingerprint(fromBase64(env.wrapped_by_sig_pub_b64));
+          const signerKey = verifyEnvelopeTrust(
+            env,
+            spaceId,
+            recipientId,
+            trust,
+            selfSigPubB64,
+            signerFp,
+            reject
+          );
           if (!signerKey) continue;
           try {
             const key = await unwrapScopeKeyEnvelope({
@@ -903,8 +974,17 @@ export function VaultProvider({ children }: { children: ReactNode }) {
       for (const env of rawEnvelopes) {
         if (allowed && !allowed.has(env.key_epoch)) continue;
         // Re-check pins: a steward must never re-wrap a key whose provenance fails (C-1).
+        const signerFp = await computeKeyFingerprint(fromBase64(env.wrapped_by_sig_pub_b64));
         const signerKey = await withTrust(me.user_id, env.space_id, (trust) =>
-          verifyEnvelopeTrust(env, env.space_id, env.recipient_membership_id, trust, selfSigPubB64, () => undefined)
+          verifyEnvelopeTrust(
+            env,
+            env.space_id,
+            env.recipient_membership_id,
+            trust,
+            selfSigPubB64,
+            signerFp,
+            () => undefined
+          )
         );
         if (!signerKey) {
           throw new Error("A key envelope failed signer verification; refusing to re-wrap it.");
@@ -1057,6 +1137,31 @@ export function VaultProvider({ children }: { children: ReactNode }) {
     [getCache]
   );
 
+  const pinInviterFingerprint = useCallback(
+    async (spaceId: string, fingerprint: string) => {
+      if (!me || !INVITER_FP_RE.test(fingerprint)) return;
+      await withTrust(me.user_id, spaceId, (trust) => {
+        if (!trust.inviterFingerprint) {
+          trust.inviterFingerprint = fingerprint;
+        }
+      });
+    },
+    [me, withTrust]
+  );
+
+  const markPinVerified = useCallback(
+    async (spaceId: string, membershipId: string) => {
+      if (!me) return;
+      await withTrust(me.user_id, spaceId, (trust) => {
+        const existing = trust.pins[membershipId];
+        if (existing) {
+          existing.verified = true;
+        }
+      });
+    },
+    [me, withTrust]
+  );
+
   const value = useMemo<VaultContextValue>(
     () => ({
       status,
@@ -1067,6 +1172,8 @@ export function VaultProvider({ children }: { children: ReactNode }) {
       keyWarnings,
       dismissKeyWarning,
       checkMemberKeys,
+      pinInviterFingerprint,
+      markPinVerified,
       acknowledgeRecoveryKey: () => setPendingRecoveryKey(null),
       registerPasskey,
       loginPasskey,
@@ -1093,6 +1200,8 @@ export function VaultProvider({ children }: { children: ReactNode }) {
       keyWarnings,
       dismissKeyWarning,
       checkMemberKeys,
+      pinInviterFingerprint,
+      markPinVerified,
       registerPasskey,
       loginPasskey,
       unlockWithRecoveryKey,

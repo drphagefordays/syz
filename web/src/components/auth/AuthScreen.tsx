@@ -547,7 +547,8 @@ export function AuthScreen({
         )}
 
         <p className="text-center text-[11px] text-syz-muted print:hidden">
-          Phase 1 MVP · AGPL-3.0 · Not yet independently audited for state-level threat models.
+          Phase 1 MVP · Build <span className="font-mono">{__SYZ_BUILD_HASH__}</span> · AGPL-3.0 ·
+          Not yet independently audited for state-level threat models.
         </p>
       </div>
     </div>
