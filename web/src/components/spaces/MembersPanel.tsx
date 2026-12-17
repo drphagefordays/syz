@@ -1201,7 +1201,7 @@ export function MembersPanel({
                 ? `Reject the pending join request for "${confirmAction.label}"? They will not receive any space keys.`
                 : confirmAction?.role === "steward"
                   ? `Submit a steward-removal cosign for "${confirmAction.label}"? Rotate the Space Key epoch after removal.`
-                  : `Remove "${confirmAction?.label ?? "this member"}" from the space? Remember to rotate the Space Key epoch afterward.`
+                  : `Remove "${confirmAction?.label ?? "this member"}" from the space? Syz rotates the Space Key straight after, so they cannot read anything written from then on.`
         }
         confirmLabel={
           confirmAction?.kind === "delete_space"

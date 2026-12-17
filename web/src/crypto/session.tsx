@@ -381,6 +381,14 @@ export function VaultProvider({ children }: { children: ReactNode }) {
             if (hit) {
               const parsed = JSON.parse(utf8Decode(hit.ciphertext)) as Partial<TrustState>;
               state = { pins: parsed.pins ?? {}, hwm: parsed.hwm ?? {} };
+              // C-1 step 1: the pending invite anchor must survive the round trip, or the
+              // check in verifyEnvelopeTrust never runs.
+              if (
+                typeof parsed.inviterFingerprint === "string" &&
+                INVITER_FP_RE.test(parsed.inviterFingerprint)
+              ) {
+                state.inviterFingerprint = parsed.inviterFingerprint;
+              }
             }
           } catch {
             // Fresh state if the cache is unavailable/corrupt
