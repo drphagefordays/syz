@@ -1697,6 +1697,7 @@ async fn m6_removal_flags_rotation_until_each_key_is_rotated() {
         &format!("/api/v1/spaces/{}/goals", s.id),
         Some(&s.alice_cookie),
         Some(json!({
+            "goal_id": Uuid::new_v4(),
             "visibility": "space",
             "urgency": "normal",
             "key_epoch": 1,
@@ -1783,6 +1784,7 @@ async fn i1_write_counter_triggers_rotation_at_2_pow_24() {
         &format!("/api/v1/spaces/{}/goals", s.id),
         Some(&s.alice_cookie),
         Some(json!({
+            "goal_id": Uuid::new_v4(),
             "visibility": "space",
             "urgency": "normal",
             "key_epoch": 1,
@@ -1806,6 +1808,7 @@ async fn i1_write_counter_triggers_rotation_at_2_pow_24() {
         &format!("/api/v1/spaces/{}/goals", s.id),
         Some(&s.alice_cookie),
         Some(json!({
+            "goal_id": Uuid::new_v4(),
             "visibility": "space",
             "urgency": "normal",
             "key_epoch": 1,

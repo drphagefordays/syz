@@ -455,6 +455,27 @@ describe("M-6 space recovery bundle validation", () => {
       "INVALID_FORMAT"
     );
 
+    // v3 wraps entries one by one; dropping or reordering them must still fail (M-4 review).
+    const tamper = async (edit: (entries: unknown[]) => unknown[]) => {
+      const head = bundle.subarray(0, 33);
+      const json = JSON.parse(new TextDecoder().decode(bundle.subarray(33))) as { entries: unknown[] };
+      json.entries = edit(json.entries);
+      return concatBytes([head, utf8Encode(JSON.stringify(json))]);
+    };
+    await expectCryptoError(
+      async () => importSpaceRecoveryBundle(SPACE_A, await tamper((e) => e.slice(0, 1)), raw),
+      "DECRYPTION_FAILED"
+    );
+    await expectCryptoError(
+      async () => importSpaceRecoveryBundle(SPACE_A, await tamper((e) => [...e].reverse()), raw),
+      "DECRYPTION_FAILED"
+    );
+    await expectCryptoError(
+      async () => importSpaceRecoveryBundle(SPACE_A, await tamper(() => []), raw),
+      "INVALID_FORMAT"
+    );
+    await expectCryptoError(() => exportSpaceRecoveryBundle(SPACE_A, [], raw), "INVALID_INPUT");
+
     const good = { v: 2, cipherSuite: CIPHER_SUITE_V1, spaceId: SPACE_A, exportedAt: "", entries: [] as unknown[] };
     const shortKey = { scopeType: "space", scopeId: SPACE_A, keyEpoch: 1, rawKeyB64: toBase64(randomBytes(16)) };
     await expectCryptoError(

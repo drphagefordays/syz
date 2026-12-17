@@ -252,12 +252,19 @@ function bundleAadV2(spaceId: string, header: Uint8Array): Uint8Array {
   return encodeFields(["syz-v2-space-recovery", spaceId, CIPHER_SUITE_V1, header]);
 }
 
+/**
+ * Each entry is wrapped on its own, so the AAD also binds the entry's position and the
+ * total count: dropping, duplicating or reordering entries breaks every tag, which keeps
+ * the whole-list integrity that v2's single ciphertext had.
+ */
 function bundleEntryAadV3(
   spaceId: string,
   header: Uint8Array,
   scopeType: ScopeType,
   scopeId: string,
-  keyEpoch: number
+  keyEpoch: number,
+  index: number,
+  count: number
 ): Uint8Array {
   return encodeFields([
     "syz-v3-space-recovery-entry",
@@ -267,6 +274,8 @@ function bundleEntryAadV3(
     scopeType,
     scopeId,
     keyEpoch,
+    index,
+    count,
   ]);
 }
 
@@ -281,9 +290,10 @@ export async function exportSpaceRecoveryBundle(
   recoveryKeyRaw: Uint8Array
 ): Promise<Uint8Array> {
   if (!spaceId) throw new SyzCryptoError("INVALID_INPUT", "Recovery bundle needs a space id");
-  if (extractableKeys.length > MAX_BUNDLE_ENTRIES) {
-    throw new SyzCryptoError("INVALID_INPUT", "Too many keys in recovery bundle");
+  if (extractableKeys.length === 0 || extractableKeys.length > MAX_BUNDLE_ENTRIES) {
+    throw new SyzCryptoError("INVALID_INPUT", "A recovery bundle needs 1 to 10,000 keys");
   }
+  const count = extractableKeys.length;
   const subtle = getSubtle();
   const salt = randomBytes(SALT_BYTES);
   const header = new Uint8Array(1 + SALT_BYTES);
@@ -293,7 +303,7 @@ export async function exportSpaceRecoveryBundle(
 
   const seen = new Set<string>();
   const entries: SpaceRecoveryEntryV3[] = [];
-  for (const item of extractableKeys) {
+  for (const [index, item] of extractableKeys.entries()) {
     if (
       (item.scopeType !== "space" && item.scopeType !== "circle") ||
       !item.scopeId ||
@@ -314,7 +324,7 @@ export async function exportSpaceRecoveryBundle(
         name: "AES-GCM",
         iv: toArrayBuffer(iv),
         additionalData: toArrayBuffer(
-          bundleEntryAadV3(spaceId, header, item.scopeType, item.scopeId, item.keyEpoch)
+          bundleEntryAadV3(spaceId, header, item.scopeType, item.scopeId, item.keyEpoch, index, count)
         ),
         tagLength: 128,
       })
@@ -401,6 +411,7 @@ export async function importSpaceRecoveryBundle(
       parsed.v !== 3 ||
       parsed.cipherSuite !== CIPHER_SUITE_V1 ||
       !Array.isArray(parsed.entries) ||
+      parsed.entries.length === 0 ||
       parsed.entries.length > MAX_BUNDLE_ENTRIES
     ) {
       throw new SyzCryptoError("INVALID_FORMAT", "Space recovery bundle mismatch");
@@ -416,7 +427,8 @@ export async function importSpaceRecoveryBundle(
       keyEpoch: number;
       key: CryptoKey;
     }[] = [];
-    for (const entry of parsed.entries) {
+    const count = parsed.entries.length;
+    for (const [index, entry] of parsed.entries.entries()) {
       if (
         !entry ||
         typeof entry !== "object" ||
@@ -458,7 +470,15 @@ export async function importSpaceRecoveryBundle(
             name: "AES-GCM",
             iv: toArrayBuffer(iv),
             additionalData: toArrayBuffer(
-              bundleEntryAadV3(spaceId, header, entry.scopeType, entry.scopeId, entry.keyEpoch)
+              bundleEntryAadV3(
+                spaceId,
+                header,
+                entry.scopeType,
+                entry.scopeId,
+                entry.keyEpoch,
+                index,
+                count
+              )
             ),
             tagLength: 128,
           },
