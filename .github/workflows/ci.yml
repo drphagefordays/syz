@@ -47,6 +47,14 @@ jobs:
         working-directory: server
         run: |
           cargo install cargo-audit --locked
+          # Advisories ignored in .cargo/audit.toml are for lockfile-only crates; fail if
+          # either is ever actually compiled into the server.
+          for crate in rsa libsqlite3-sys; do
+            if cargo tree -q --locked --target all -e normal,build,dev -i "$crate" 2>/dev/null | grep -q .; then
+              echo "::error::$crate is now in the build graph; its advisory can no longer be ignored"
+              exit 1
+            fi
+          done
           cargo audit
 
   rust-server:
