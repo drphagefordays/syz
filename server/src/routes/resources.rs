@@ -343,16 +343,7 @@ pub async fn update_resource(
             )
             .await?
         };
-        ensure_writable_epoch(
-            &mut tx,
-            space_id,
-            p_scope,
-            p_scope_id,
-            expected_ep,
-            ep,
-            1,
-        )
-        .await?;
+        ensure_writable_epoch(&mut tx, space_id, p_scope, p_scope_id, expected_ep, ep, 1).await?;
         let ct = decode_b64(ct_b64, "payload_ct_b64")?;
         sqlx::query(
             "UPDATE resources SET payload_ct = $1, key_epoch = $2 WHERE id = $3 AND space_id = $4",

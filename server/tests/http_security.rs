@@ -1794,7 +1794,10 @@ async fn i1_write_counter_triggers_rotation_at_2_pow_24() {
     assert_eq!(st, StatusCode::CREATED, "{body}");
 
     let (space_flag, _) = rotation_flags(&c, &s).await;
-    assert!(space_flag.is_string(), "expected rotation flag at 2^24: {space_flag}");
+    assert!(
+        space_flag.is_string(),
+        "expected rotation flag at 2^24: {space_flag}"
+    );
 
     // Subsequent writes at epoch 1 are blocked with 409 KEY_ROTATION_REQUIRED.
     let (st, _, blocked) = send(
