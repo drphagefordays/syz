@@ -1,6 +1,6 @@
 import { fromBase64, type ScopeKeyring } from "@syz/crypto";
 import { useQuery } from "@tanstack/react-query";
-import { Copy, Lock, X } from "lucide-react";
+import { Copy, Lock } from "lucide-react";
 import { useEffect, useState } from "react";
 import { api } from "../../api/client.ts";
 import type { DecryptedGoalPayload } from "../../api/types.ts";
@@ -9,24 +9,27 @@ import {
   buildEncryptedCloneBatch,
   type CloneChecklistItem,
 } from "../../domain/clone.ts";
-import { Badge, Button, Input } from "../ui/Primitives.tsx";
+import { Badge, Button, Input, ModalDialog } from "../ui/Primitives.tsx";
 
 export function CloneModal({
   spaceId,
   goalId,
   keyring,
+  circleKeyrings,
   onClose,
   onCloned,
 }: {
   spaceId: string;
   goalId: string;
   keyring: ScopeKeyring;
+  circleKeyrings: ReadonlyMap<string, ScopeKeyring>;
   onClose: () => void;
   onCloned: (newRootId: string) => void;
 }) {
   const [checklist, setChecklist] = useState<CloneChecklistItem[]>([]);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [titles, setTitles] = useState<Record<string, string>>({});
+  const [titlesReady, setTitlesReady] = useState(false);
   const [startExecuting, setStartExecuting] = useState(true);
   const [suffix, setSuffix] = useState(" (next)");
   const [busy, setBusy] = useState(false);
@@ -41,16 +44,29 @@ export function CloneModal({
     const sk = query.data;
     if (!sk) return;
     let cancelled = false;
+    setTitlesReady(false);
     const items = buildCloneChecklist(sk);
     setChecklist(items);
     setSelected(new Set(items.filter((i) => i.defaultSelected).map((i) => i.goalId)));
 
     (async () => {
       const nextTitles: Record<string, string> = {};
-      for (const g of sk.goals) {
-        if (keyring.hasEpoch(g.key_epoch)) {
+      await Promise.all(
+        sk.goals.map(async (g) => {
+          const ring =
+            g.visibility === "space" || !g.circle_id
+              ? keyring
+              : circleKeyrings.get(g.circle_id) ?? null;
+          if (!ring) {
+            nextTitles[g.id] = "(Missing circle key)";
+            return;
+          }
+          if (!ring.hasEpoch(g.key_epoch)) {
+            nextTitles[g.id] = "(Missing epoch key)";
+            return;
+          }
           try {
-            const dec = await keyring.decryptEpoch<DecryptedGoalPayload>(
+            const dec = await ring.decryptEpoch<DecryptedGoalPayload>(
               "goal",
               g.id,
               g.key_epoch,
@@ -58,31 +74,35 @@ export function CloneModal({
             );
             nextTitles[g.id] = dec.title;
           } catch {
-            nextTitles[g.id] = "(Encrypted)";
+            nextTitles[g.id] = "(Unable to decrypt)";
           }
-        }
+        })
+      );
+      if (!cancelled) {
+        setTitles(nextTitles);
+        setTitlesReady(true);
       }
-      if (!cancelled) setTitles(nextTitles);
     })();
     return () => {
       cancelled = true;
     };
-  }, [query.data, keyring]);
+  }, [query.data, keyring, circleKeyrings]);
 
   async function handleConfirm() {
     if (!query.data) return;
     setError(null);
     setBusy(true);
     try {
-      const batch = await buildEncryptedCloneBatch({
+      const { batch, newRootGoalId } = await buildEncryptedCloneBatch({
         skeleton: query.data,
         selectedGoalIds: selected,
         startValidAsExecuting: startExecuting,
         spaceKeyring: keyring,
+        circleKeyrings,
         rootTitleSuffix: suffix,
       });
-      const res = await api.clone.submitBatch(spaceId, batch);
-      onCloned(res.created_goal_ids[0] ?? goalId);
+      await api.clone.submitBatch(spaceId, batch);
+      onCloned(newRootGoalId);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Clone failed");
     } finally {
@@ -91,63 +111,85 @@ export function CloneModal({
   }
 
   return (
-    <div
-      className="fixed inset-0 z-40 flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm"
-      role="dialog"
-      aria-label="Clone upstream subgraph"
-    >
-      <div className="flex max-h-[85vh] w-full max-w-lg flex-col rounded-xl border border-syz-border bg-syz-surface">
-        <div className="flex items-center justify-between border-b border-syz-border px-4 py-3">
-          <h2 className="flex items-center gap-2 text-sm font-semibold">
-            <Copy className="h-4 w-4 text-syz-cyan" />
-            Clone upstream subgraph
-          </h2>
-          <Button variant="ghost" className="px-2" onClick={onClose} aria-label="Close">
-            <X className="h-4 w-4" />
+    <ModalDialog
+      open
+      onOpenChange={(next) => {
+        if (!next && !busy) onClose();
+      }}
+      className="max-w-lg"
+      title={
+        <span className="flex items-center gap-2">
+          <Copy className="h-4 w-4 text-syz-cyan" />
+          Clone upstream subgraph
+        </span>
+      }
+      footer={
+        <>
+          <Button variant="ghost" disabled={busy} onClick={onClose}>
+            Cancel
           </Button>
+          <Button disabled={busy || selected.size === 0 || !query.data} onClick={handleConfirm}>
+            {busy ? "Cloning..." : `Clone ${selected.size} goal(s)`}
+          </Button>
+        </>
+      }
+    >
+      <div className="space-y-4 text-xs">
+        {query.isLoading && (
+          <p className="py-6 text-center text-syz-muted">Loading upstream dependency graph…</p>
+        )}
+        {query.isError && (
+          <div
+            role="alert"
+            className="rounded-lg border border-syz-magenta/60 bg-syz-magenta/10 px-3 py-2 text-syz-magentaInk"
+          >
+            {query.error instanceof Error ? query.error.message : "Could not load clone preview."}
+          </div>
+        )}
+        {error && (
+          <div
+            role="alert"
+            className="rounded-lg border border-syz-magenta/60 bg-syz-magenta/10 px-3 py-2 text-syz-magentaInk"
+          >
+            {error}
+          </div>
+        )}
+        {query.data?.has_unreadable_upstream && (
+          <div className="flex items-start gap-2 rounded-lg border border-syz-amber/60 bg-syz-amber/10 p-3 text-syz-amberInk">
+            <Lock className="mt-0.5 h-4 w-4 shrink-0 text-syz-amber" />
+            <span>
+              One or more restricted upstream goals are hidden from you and will{" "}
+              <strong>not</strong> be cloned.
+            </span>
+          </div>
+        )}
+
+        <div className="space-y-1">
+          <label className="block font-medium text-syz-muted" htmlFor="clone-suffix">
+            Root title suffix (optional)
+          </label>
+          <Input
+            id="clone-suffix"
+            value={suffix}
+            onChange={(e) => setSuffix(e.target.value)}
+            placeholder="e.g. (Next Sunday)"
+          />
         </div>
 
-        <div className="flex-1 space-y-4 overflow-y-auto p-4 text-xs">
-          {error && (
-            <div className="rounded-lg border border-syz-magenta/60 bg-syz-magenta/10 px-3 py-2 text-syz-magentaInk">
-              {error}
-            </div>
-          )}
-          {query.data?.has_unreadable_upstream && (
-            <div className="flex items-start gap-2 rounded-lg border border-syz-amber/60 bg-syz-amber/10 p-3 text-syz-amberInk">
-              <Lock className="mt-0.5 h-4 w-4 shrink-0 text-syz-amber" />
-              <span>
-                One or more restricted upstream goals are hidden from you and will{" "}
-                <strong>not</strong> be cloned.
-              </span>
-            </div>
-          )}
+        <label className="flex cursor-pointer items-start gap-2 text-syz-text">
+          <input
+            type="checkbox"
+            checked={startExecuting}
+            onChange={(e) => setStartExecuting(e.target.checked)}
+            className="mt-0.5 accent-syz-cyan"
+          />
+          <span>
+            <strong>Start valid cloned goals as Executing</strong> (goals missing BY/USING stay in
+            Exploring). Old objections and claims are reset; shared durable tools are reused.
+          </span>
+        </label>
 
-          <div className="space-y-1">
-            <label className="block font-medium text-syz-muted" htmlFor="clone-suffix">
-              Root title suffix (optional)
-            </label>
-            <Input
-              id="clone-suffix"
-              value={suffix}
-              onChange={(e) => setSuffix(e.target.value)}
-              placeholder="e.g. (Next Sunday)"
-            />
-          </div>
-
-          <label className="flex cursor-pointer items-start gap-2 text-syz-text">
-            <input
-              type="checkbox"
-              checked={startExecuting}
-              onChange={(e) => setStartExecuting(e.target.checked)}
-              className="mt-0.5 accent-syz-cyan"
-            />
-            <span>
-              <strong>Start valid cloned goals as Executing</strong> (goals missing BY/USING stay in
-              Exploring). Old objections and claims are reset; shared durable tools are reused.
-            </span>
-          </label>
-
+        {query.data && (
           <div className="space-y-1.5">
             <p className="font-medium text-syz-muted">
               Goals to include ({selected.size} / {checklist.length}):
@@ -174,7 +216,7 @@ export function CloneModal({
                     />
                     <div>
                       <p className="font-medium text-syz-text">
-                        {titles[item.goalId] ?? "Decrypting..."}
+                        {titles[item.goalId] ?? (titlesReady ? "(Unable to decrypt)" : "Decrypting…")}
                       </p>
                       <p className="text-[11px] text-syz-muted">{item.reason}</p>
                     </div>
@@ -184,17 +226,8 @@ export function CloneModal({
               );
             })}
           </div>
-        </div>
-
-        <div className="flex justify-end gap-2 border-t border-syz-border px-4 py-3">
-          <Button variant="ghost" onClick={onClose}>
-            Cancel
-          </Button>
-          <Button disabled={busy || selected.size === 0} onClick={handleConfirm}>
-            {busy ? "Cloning..." : `Clone ${selected.size} goal(s)`}
-          </Button>
-        </div>
+        )}
       </div>
-    </div>
+    </ModalDialog>
   );
 }

@@ -4,10 +4,12 @@
 
 /* Daylight high-contrast theme (outdoor / sunlight fieldwork) */
 :root {
+  color-scheme: light;
   --syz-bg-rgb: 248 250 252;
   --syz-surface-rgb: 255 255 255;
   --syz-surface-2-rgb: 241 245 249;
   --syz-border-rgb: 203 213 225;
+  --syz-border-strong-rgb: 148 163 184;
   --syz-text-rgb: 15 23 42;
   --syz-muted-rgb: 71 85 105;
   --syz-cyan-rgb: 14 116 144;
@@ -42,6 +44,7 @@
   --syz-surface-rgb: 15 23 42;
   --syz-surface-2-rgb: 22 32 56;
   --syz-border-rgb: 30 41 59;
+  --syz-border-strong-rgb: 71 85 105;
   --syz-text-rgb: 241 245 249;
   --syz-muted-rgb: 148 163 184;
   --syz-cyan-rgb: 34 211 238;
@@ -135,6 +138,35 @@ select:-webkit-autofill {
   background-color: var(--syz-surface-2);
 }
 
+/* Suppress uneven mid-fade transitions during theme toggle */
+html.theme-switching *,
+html.theme-switching *::before,
+html.theme-switching *::after {
+  transition: none !important;
+}
+
+.syz-flow .react-flow,
+.syz-flow .react-flow.dark {
+  --xy-background-color: var(--syz-bg);
+  --xy-background-color-default: var(--syz-bg);
+  background-color: var(--syz-bg) !important;
+}
+
 .syz-flow .react-flow__controls-button svg {
   fill: currentColor;
+}
+
+@media print {
+  html,
+  body {
+    background: #ffffff !important;
+    background-image: none !important;
+    color: #0f172a !important;
+  }
+  .syz-print-card {
+    border: 2px solid #0f172a !important;
+    background: #ffffff !important;
+    color: #0f172a !important;
+    box-shadow: none !important;
+  }
 }

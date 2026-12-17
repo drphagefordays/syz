@@ -17,6 +17,14 @@ export interface SearchHit {
   score: number;
 }
 
+const SIMILARITY_STOPWORDS = new Set([
+  "the", "and", "for", "with", "from", "into", "onto", "that", "this", "these",
+  "those", "our", "your", "their", "its", "are", "was", "were", "will", "would",
+  "can", "could", "should", "have", "has", "had", "get", "set", "make", "out",
+  "about", "over", "under", "after", "before", "all", "new", "more", "some",
+  "one", "two", "per", "via", "not", "but", "how", "who", "what", "when", "where",
+]);
+
 /**
  * In-memory client-side search & similar-goal index powered by MiniSearch.
  * Runs strictly over decrypted visible items (cannot leak restricted titles).
@@ -85,8 +93,13 @@ export class SyzSearchIndex {
   findSimilarGoals(candidateTitle: string, excludeId?: string, limit = 3): SearchHit[] {
     const trimmed = candidateTitle.trim();
     if (trimmed.length < 4) return [];
+    const tokens = trimmed
+      .toLowerCase()
+      .split(/[^a-z0-9]+/i)
+      .filter((t) => t.length >= 3 && !SIMILARITY_STOPWORDS.has(t));
+    if (tokens.length === 0) return [];
     return this.index
-      .search(trimmed, {
+      .search(tokens.join(" "), {
         fields: ["title"],
         fuzzy: 0.25,
         prefix: true,

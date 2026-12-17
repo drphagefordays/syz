@@ -16,6 +16,7 @@ import {
   toArrayBuffer,
   toBase64,
   unwrapScopeKeyEnvelope,
+  utf8Decode,
   utf8Encode,
   type IdentityKeyPair,
 } from "@syz/crypto";
@@ -30,8 +31,11 @@ import {
   type ReactNode,
 } from "react";
 import { api, ApiClientError } from "../api/client.ts";
-import type { AuthMeDto, KeyEnvelopeDto } from "../api/types.ts";
+import type { AuthMeDto, KeyEnvelopeDto, SpaceSummaryDto } from "../api/types.ts";
 import { clearAllOnboardingState } from "../lib/onboarding.ts";
+
+const AUTH_CACHE_SPACE = "__auth__";
+const SPACES_CACHE_SPACE = "__spaces__";
 
 const IDLE_LOCK_MS = 15 * 60 * 1000; // 15 minutes
 
@@ -93,6 +97,11 @@ export interface VaultContextValue {
   }>;
   cacheSpaceSnapshot: (spaceId: string, ciphertext: Uint8Array, keyEpoch: number) => Promise<void>;
   readCachedSpaceSnapshot: (spaceId: string) => Promise<{ ciphertext: Uint8Array; keyEpoch: number } | null>;
+  cacheSpaceSummary: (summary: SpaceSummaryDto) => Promise<void>;
+  readCachedSpaceSummary: (spaceId: string) => Promise<SpaceSummaryDto | null>;
+  cacheSpacesList: (spaces: SpaceSummaryDto[]) => Promise<void>;
+  readCachedSpacesList: () => Promise<SpaceSummaryDto[] | null>;
+  wipeSpaceCache: (spaceId: string) => Promise<void>;
   /** Volatile in-memory steward unwrap; caller MUST discard returned keys after use. */
   unwrapSpaceEnvelopesForSteward: (
     rawEnvelopes: readonly KeyEnvelopeDto[],
@@ -112,7 +121,33 @@ export function VaultProvider({ children }: { children: ReactNode }) {
   const keyringsRef = useRef<Map<string, ScopeKeyring>>(new Map());
   const circleKeyringsRef = useRef<Map<string, Map<string, ScopeKeyring>>>(new Map());
   const rawEnvelopesRef = useRef<Map<string, KeyEnvelopeDto[]>>(new Map());
-  const cacheRef = useRef<IndexedDbKeyCache>(new IndexedDbKeyCache());
+  const cacheRef = useRef<IndexedDbKeyCache | null>(null);
+
+  const getCache = useCallback((): IndexedDbKeyCache => {
+    if (!cacheRef.current) {
+      cacheRef.current = new IndexedDbKeyCache();
+    }
+    return cacheRef.current;
+  }, []);
+
+  const cacheAuthMe = useCallback(
+    async (user: AuthMeDto) => {
+      try {
+        await getCache().putCiphertext({
+          key: `${AUTH_CACHE_SPACE}:me`,
+          spaceId: AUTH_CACHE_SPACE,
+          entityType: "auth_me",
+          entityId: "me",
+          keyEpoch: 0,
+          ciphertext: utf8Encode(JSON.stringify(user)),
+          updatedAt: Date.now(),
+        });
+      } catch {
+        // Ignore IndexedDB quota/availability issues
+      }
+    },
+    [getCache]
+  );
 
   const clearVolatileKeys = useCallback(() => {
     for (const ring of keyringsRef.current.values()) {
@@ -141,16 +176,16 @@ export function VaultProvider({ children }: { children: ReactNode }) {
     clearVolatileKeys();
     clearAllOnboardingState();
     try {
-      await cacheRef.current.wipeAll();
+      await getCache().wipeAll();
     } catch {
       // Ignore IndexedDB error
     }
     setMe(null);
     setPendingRecoveryKey(null);
     setStatus("signed_out");
-  }, [clearVolatileKeys]);
+  }, [clearVolatileKeys, getCache]);
 
-  // Initial session check on mount
+  // Initial session check on mount (falls back to cached AuthMeDto when offline)
   useEffect(() => {
     let active = true;
     api.auth
@@ -160,21 +195,46 @@ export function VaultProvider({ children }: { children: ReactNode }) {
         setServerReachable(true);
         setMe(user);
         setStatus("locked");
+        void cacheAuthMe(user);
       })
-      .catch((err: unknown) => {
+      .catch(async (err: unknown) => {
         if (!active) return;
         if (err instanceof ApiClientError && err.status === 401) {
           setServerReachable(true);
-        } else {
-          setServerReachable(false);
+          try {
+            await getCache().wipeSpace(AUTH_CACHE_SPACE);
+            await getCache().wipeSpace(SPACES_CACHE_SPACE);
+          } catch {
+            // Ignore
+          }
+          if (!active) return;
+          setMe(null);
+          setStatus("signed_out");
+          return;
         }
+        setServerReachable(false);
+        try {
+          const rows = await getCache().getCiphertextsBySpace(AUTH_CACHE_SPACE);
+          const hit = rows.find((r) => r.key === `${AUTH_CACHE_SPACE}:me`);
+          if (hit && active) {
+            const cached = JSON.parse(utf8Decode(hit.ciphertext)) as AuthMeDto;
+            if (cached?.user_id && cached?.key_backup_recovery_b64) {
+              setMe(cached);
+              setStatus("locked");
+              return;
+            }
+          }
+        } catch {
+          // Ignore cache corruption
+        }
+        if (!active) return;
         setMe(null);
         setStatus("signed_out");
       });
     return () => {
       active = false;
     };
-  }, []);
+  }, [cacheAuthMe, getCache]);
 
   // Auto-lock on 15 minutes of inactivity
   useEffect(() => {
@@ -256,10 +316,11 @@ export function VaultProvider({ children }: { children: ReactNode }) {
       setPendingRecoveryKey(recovery.formatted);
       setServerReachable(true);
       setStatus("unlocked");
+      void cacheAuthMe(user);
     } finally {
       recovery.raw.fill(0);
     }
-  }, []);
+  }, [cacheAuthMe]);
 
   const loginPasskey = useCallback(async () => {
     const start = await api.auth.loginStart();
@@ -285,6 +346,7 @@ export function VaultProvider({ children }: { children: ReactNode }) {
       });
       setMe(user);
       setServerReachable(true);
+      void cacheAuthMe(user);
 
       if (prfBytes && user.key_backup_prf_b64) {
         try {
@@ -304,7 +366,7 @@ export function VaultProvider({ children }: { children: ReactNode }) {
     } finally {
       prfBytes?.fill(0);
     }
-  }, []);
+  }, [cacheAuthMe]);
 
   const unlockWithRecoveryKey = useCallback(
     async (formattedKey: string) => {
@@ -351,35 +413,69 @@ export function VaultProvider({ children }: { children: ReactNode }) {
         return { keyring: existing, circleKeyrings: existingCircles, rawEnvelopes: existingEnvs };
       }
 
-      const envelopes = await api.keys.listEnvelopes(spaceId);
+      let envelopes: KeyEnvelopeDto[];
+      try {
+        envelopes = await api.keys.listEnvelopes(spaceId);
+        setServerReachable(true);
+        try {
+          await getCache().putCiphertext({
+            key: `${spaceId}:envelopes`,
+            spaceId,
+            entityType: "key_envelopes",
+            entityId: spaceId,
+            keyEpoch: 0,
+            ciphertext: utf8Encode(JSON.stringify(envelopes)),
+            updatedAt: Date.now(),
+          });
+        } catch {
+          // Ignore IndexedDB error
+        }
+      } catch (err) {
+        if (
+          err instanceof ApiClientError &&
+          (err.status === 401 || err.status === 403 || err.status === 404)
+        ) {
+          throw err;
+        }
+        setServerReachable(false);
+        const rows = await getCache().getCiphertextsBySpace(spaceId).catch(() => []);
+        const hit = rows.find((r) => r.key === `${spaceId}:envelopes`);
+        if (!hit) throw err;
+        envelopes = JSON.parse(utf8Decode(hit.ciphertext)) as KeyEnvelopeDto[];
+      }
+
       const ring = new ScopeKeyring(spaceId, "space", spaceId);
       const cMap = new Map<string, ScopeKeyring>();
       for (const env of envelopes) {
-        const key = await unwrapScopeKeyEnvelope({
-          envelope: {
-            spaceId: env.space_id,
-            scopeType: env.scope_type,
-            scopeId: env.scope_id,
-            keyEpoch: env.key_epoch,
-            cipherSuite: CIPHER_SUITE_V1,
-            recipientMembershipId: env.recipient_membership_id,
-            wrappedByMembershipId: env.wrapped_by_membership_id,
-            wrappedKey: fromBase64(env.wrapped_key_b64),
-            signature: fromBase64(env.signature_b64),
-          },
-          recipientEncPriv: identity.enc.privateKey,
-          stewardSigPubSpki: fromBase64(env.wrapped_by_sig_pub_b64),
-          extractable: false,
-        });
-        if (env.scope_type === "space" && env.scope_id === spaceId) {
-          ring.setKey(env.key_epoch, key);
-        } else if (env.scope_type === "circle") {
-          let cRing = cMap.get(env.scope_id);
-          if (!cRing) {
-            cRing = new ScopeKeyring(spaceId, "circle", env.scope_id);
-            cMap.set(env.scope_id, cRing);
+        try {
+          const key = await unwrapScopeKeyEnvelope({
+            envelope: {
+              spaceId: env.space_id,
+              scopeType: env.scope_type,
+              scopeId: env.scope_id,
+              keyEpoch: env.key_epoch,
+              cipherSuite: CIPHER_SUITE_V1,
+              recipientMembershipId: env.recipient_membership_id,
+              wrappedByMembershipId: env.wrapped_by_membership_id,
+              wrappedKey: fromBase64(env.wrapped_key_b64),
+              signature: fromBase64(env.signature_b64),
+            },
+            recipientEncPriv: identity.enc.privateKey,
+            stewardSigPubSpki: fromBase64(env.wrapped_by_sig_pub_b64),
+            extractable: false,
+          });
+          if (env.scope_type === "space" && env.scope_id === spaceId) {
+            ring.setKey(env.key_epoch, key);
+          } else if (env.scope_type === "circle") {
+            let cRing = cMap.get(env.scope_id);
+            if (!cRing) {
+              cRing = new ScopeKeyring(spaceId, "circle", env.scope_id);
+              cMap.set(env.scope_id, cRing);
+            }
+            cRing.setKey(env.key_epoch, key);
           }
-          cRing.setKey(env.key_epoch, key);
+        } catch (unwrapErr) {
+          console.warn("Skipping invalid/undecryptable key envelope", env.id, unwrapErr);
         }
       }
 
@@ -388,7 +484,7 @@ export function VaultProvider({ children }: { children: ReactNode }) {
       rawEnvelopesRef.current.set(spaceId, envelopes);
       return { keyring: ring, circleKeyrings: cMap, rawEnvelopes: envelopes };
     },
-    [identity]
+    [identity, getCache]
   );
 
   const unwrapSpaceEnvelopesForSteward = useCallback(
@@ -434,7 +530,7 @@ export function VaultProvider({ children }: { children: ReactNode }) {
   const cacheSpaceSnapshot = useCallback(
     async (spaceId: string, ciphertext: Uint8Array, keyEpoch: number) => {
       try {
-        await cacheRef.current.putCiphertext({
+        await getCache().putCiphertext({
           key: `${spaceId}:snapshot`,
           spaceId,
           entityType: "space_snapshot",
@@ -447,18 +543,101 @@ export function VaultProvider({ children }: { children: ReactNode }) {
         // Ignore IndexedDB quota/availability issues
       }
     },
-    []
+    [getCache]
   );
 
-  const readCachedSpaceSnapshot = useCallback(async (spaceId: string) => {
+  const readCachedSpaceSnapshot = useCallback(
+    async (spaceId: string) => {
+      try {
+        const rows = await getCache().getCiphertextsBySpace(spaceId);
+        const hit = rows.find((r) => r.key === `${spaceId}:snapshot`);
+        return hit ? { ciphertext: hit.ciphertext, keyEpoch: hit.keyEpoch } : null;
+      } catch {
+        return null;
+      }
+    },
+    [getCache]
+  );
+
+  const cacheSpaceSummary = useCallback(
+    async (summary: SpaceSummaryDto) => {
+      try {
+        await getCache().putCiphertext({
+          key: `${summary.space_id}:summary`,
+          spaceId: summary.space_id,
+          entityType: "space_summary",
+          entityId: summary.space_id,
+          keyEpoch: summary.current_key_epoch ?? 0,
+          ciphertext: utf8Encode(JSON.stringify(summary)),
+          updatedAt: Date.now(),
+        });
+      } catch {
+        // Ignore
+      }
+    },
+    [getCache]
+  );
+
+  const readCachedSpaceSummary = useCallback(
+    async (spaceId: string) => {
+      try {
+        const rows = await getCache().getCiphertextsBySpace(spaceId);
+        const hit = rows.find((r) => r.key === `${spaceId}:summary`);
+        return hit ? (JSON.parse(utf8Decode(hit.ciphertext)) as SpaceSummaryDto) : null;
+      } catch {
+        return null;
+      }
+    },
+    [getCache]
+  );
+
+  const cacheSpacesList = useCallback(
+    async (spaces: SpaceSummaryDto[]) => {
+      try {
+        await getCache().putCiphertext({
+          key: `${SPACES_CACHE_SPACE}:list`,
+          spaceId: SPACES_CACHE_SPACE,
+          entityType: "spaces_list",
+          entityId: "list",
+          keyEpoch: 0,
+          ciphertext: utf8Encode(JSON.stringify(spaces)),
+          updatedAt: Date.now(),
+        });
+      } catch {
+        // Ignore
+      }
+    },
+    [getCache]
+  );
+
+  const readCachedSpacesList = useCallback(async () => {
     try {
-      const rows = await cacheRef.current.getCiphertextsBySpace(spaceId);
-      const hit = rows.find((r) => r.key === `${spaceId}:snapshot`);
-      return hit ? { ciphertext: hit.ciphertext, keyEpoch: hit.keyEpoch } : null;
+      const rows = await getCache().getCiphertextsBySpace(SPACES_CACHE_SPACE);
+      const hit = rows.find((r) => r.key === `${SPACES_CACHE_SPACE}:list`);
+      return hit ? (JSON.parse(utf8Decode(hit.ciphertext)) as SpaceSummaryDto[]) : null;
     } catch {
       return null;
     }
-  }, []);
+  }, [getCache]);
+
+  const wipeSpaceCache = useCallback(
+    async (spaceId: string) => {
+      keyringsRef.current.get(spaceId)?.clear();
+      keyringsRef.current.delete(spaceId);
+      const cMap = circleKeyringsRef.current.get(spaceId);
+      if (cMap) {
+        for (const r of cMap.values()) r.clear();
+        circleKeyringsRef.current.delete(spaceId);
+      }
+      rawEnvelopesRef.current.delete(spaceId);
+      try {
+        await getCache().wipeSpace(spaceId);
+      } catch {
+        // Ignore
+      }
+    },
+    [getCache]
+  );
 
   const value = useMemo<VaultContextValue>(
     () => ({
@@ -477,6 +656,11 @@ export function VaultProvider({ children }: { children: ReactNode }) {
       loadSpaceKeyring,
       cacheSpaceSnapshot,
       readCachedSpaceSnapshot,
+      cacheSpaceSummary,
+      readCachedSpaceSummary,
+      cacheSpacesList,
+      readCachedSpacesList,
+      wipeSpaceCache,
       unwrapSpaceEnvelopesForSteward,
     }),
     [
@@ -494,6 +678,11 @@ export function VaultProvider({ children }: { children: ReactNode }) {
       loadSpaceKeyring,
       cacheSpaceSnapshot,
       readCachedSpaceSnapshot,
+      cacheSpaceSummary,
+      readCachedSpaceSummary,
+      cacheSpacesList,
+      readCachedSpacesList,
+      wipeSpaceCache,
       unwrapSpaceEnvelopesForSteward,
     ]
   );

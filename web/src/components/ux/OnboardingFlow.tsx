@@ -1,3 +1,4 @@
+import * as Dialog from "@radix-ui/react-dialog";
 import {
   ArrowLeft,
   ArrowRight,
@@ -14,7 +15,7 @@ import {
   ShieldCheck,
   X,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import type { OnboardingStepDef, OnboardingStepId } from "../../lib/onboarding.ts";
 import { Badge, Button, Card } from "../ui/Primitives.tsx";
 import { SyzLogo } from "../ui/SyzLogo.tsx";
@@ -34,24 +35,22 @@ export function OnboardingWelcomeModal({
 }) {
   const [step, setStep] = useState(0);
 
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onDismiss();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onDismiss]);
-
   const greeting = alias?.trim() ? `Welcome, ${alias.trim()}` : "Welcome to this space";
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-sm"
-      role="dialog"
-      aria-modal="true"
-      aria-label="Getting started with Syz"
+    <Dialog.Root
+      open
+      onOpenChange={(next) => {
+        if (!next) onDismiss();
+      }}
     >
-      <div className="flex max-h-[90vh] w-full max-w-lg flex-col overflow-hidden rounded-2xl border border-syz-cyan/50 bg-syz-surface shadow-2xl">
+      <Dialog.Portal>
+        <Dialog.Overlay className="fixed inset-0 z-50 bg-black/65 backdrop-blur-sm" />
+        <Dialog.Content
+          aria-describedby={undefined}
+          className="fixed left-1/2 top-1/2 z-50 flex max-h-[90vh] w-[calc(100%-2rem)] max-w-lg -translate-x-1/2 -translate-y-1/2 flex-col overflow-hidden rounded-2xl border border-syz-cyan/50 bg-syz-surface shadow-2xl focus:outline-none"
+        >
+          <Dialog.Title className="sr-only">Getting started with Syz</Dialog.Title>
         {/* Header */}
         <div className="flex items-center justify-between border-b border-syz-border px-5 py-3.5">
           <div className="flex items-center gap-2.5">
@@ -279,9 +278,10 @@ export function OnboardingWelcomeModal({
               </Button>
             </div>
           )}
-        </div>
-      </div>
-    </div>
+          </div>
+        </Dialog.Content>
+      </Dialog.Portal>
+    </Dialog.Root>
   );
 }
 
@@ -389,15 +389,21 @@ export function OnboardingChecklist({
                   <div className="flex items-start gap-2.5">
                     <button
                       type="button"
+                      role="checkbox"
+                      aria-checked={done}
                       onClick={() => onToggleStep(s.id)}
                       aria-label={done ? `Mark "${s.title}" incomplete` : `Mark "${s.title}" done`}
-                      className={`mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded border transition ${
-                        done
-                          ? "border-syz-emerald bg-syz-emerald text-white dark:text-slate-950"
-                          : "border-syz-border hover:border-syz-cyan"
-                      }`}
+                      className="flex h-6 w-6 shrink-0 items-center justify-center rounded transition hover:bg-syz-surface2"
                     >
-                      {done && <Check className="h-3 w-3 stroke-[3]" />}
+                      <span
+                        className={`flex h-4 w-4 items-center justify-center rounded border transition ${
+                          done
+                            ? "border-syz-emerald bg-syz-emerald text-white dark:text-slate-950"
+                            : "border-syz-border-strong"
+                        }`}
+                      >
+                        {done && <Check className="h-3 w-3 stroke-[3]" />}
+                      </span>
                     </button>
                     <div>
                       <p

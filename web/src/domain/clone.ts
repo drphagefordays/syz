@@ -71,26 +71,58 @@ export interface BuildCloneBatchOptions {
   selectedGoalIds: ReadonlySet<string>;
   startValidAsExecuting: boolean;
   spaceKeyring: ScopeKeyring;
+  circleKeyrings?: ReadonlyMap<string, ScopeKeyring>;
   /** Optional suffix appended to cloned root goal title (e.g. " (next)"). */
   rootTitleSuffix?: string;
+}
+
+export interface BuiltCloneBatch {
+  batch: CloneBatchRequestDto;
+  newRootGoalId: string;
 }
 
 /**
  * Decrypts the selected visible upstream subgraph, builds a diamond-preserving
  * `oldId -> newUuid` map, reuses shared non-consumable resources, resets consumable
- * clones to `needed`, and re-encrypts all payloads under the current epoch.
+ * clones (and outputs of cloned producer goals) to `needed`, and re-encrypts all
+ * payloads under each item's current scope epoch (space or circle).
  * Restricted upstream nodes outside `skeleton.goals` are never cloned.
  */
 export async function buildEncryptedCloneBatch(
   opts: BuildCloneBatchOptions
-): Promise<CloneBatchRequestDto> {
-  const { skeleton, selectedGoalIds, startValidAsExecuting, spaceKeyring } = opts;
+): Promise<BuiltCloneBatch> {
+  const { skeleton, selectedGoalIds, startValidAsExecuting, spaceKeyring, circleKeyrings } = opts;
   const selectedGoals = skeleton.goals.filter((g) => selectedGoalIds.has(g.id));
+  const goalsById = new Map(skeleton.goals.map((g) => [g.id, g]));
+  const resourcesById = new Map(skeleton.resources.map((r) => [r.id, r]));
+
+  const requireGoalRing = (g: GoalDto): {
+    ring: ScopeKeyring;
+    scopeType: "space" | "circle";
+    scopeId: string;
+  } => {
+    if (g.visibility === "space" || !g.circle_id) {
+      return { ring: spaceKeyring, scopeType: "space", scopeId: spaceKeyring.spaceId };
+    }
+    const cRing = circleKeyrings?.get(g.circle_id);
+    if (!cRing) {
+      throw new Error(
+        `Missing encryption key for circle ${g.circle_id.slice(0, 8)} — cannot clone circle-scoped goal.`
+      );
+    }
+    return { ring: cRing, scopeType: "circle", scopeId: g.circle_id };
+  };
 
   // Diamond-preserving goal ID map (every old goal gets exactly one new UUID).
   const goalIdMap = new Map<string, string>();
   for (const g of selectedGoals) {
     goalIdMap.set(g.id, crypto.randomUUID());
+  }
+
+  const rootGoal = goalsById.get(skeleton.root_goal_id);
+  const newRootGoalId = goalIdMap.get(skeleton.root_goal_id) ?? selectedGoals.map((g) => goalIdMap.get(g.id)!)[0];
+  if (!newRootGoalId) {
+    throw new Error("Select at least one goal to clone.");
   }
 
   // Decide which resources are cloned vs. reused.
@@ -115,37 +147,56 @@ export async function buildEncryptedCloneBatch(
       continue;
     }
 
+    const srcRing =
+      r.payload_scope === "circle"
+        ? circleKeyrings?.get(r.payload_scope_id) ?? null
+        : spaceKeyring;
+    if (!srcRing) {
+      throw new Error(
+        `Missing circle key ${r.payload_scope_id.slice(0, 8)} — cannot decrypt resource for cloning.`
+      );
+    }
+
+    const targetOrigGoalId =
+      (scopeSelected && r.scope_goal_id) ||
+      (producerSelected && r.produced_by_goal_id) ||
+      rootGoal?.id ||
+      selectedGoals[0]!.id;
+    const targetOrigGoal = goalsById.get(targetOrigGoalId);
+    const dstScope = targetOrigGoal
+      ? requireGoalRing(targetOrigGoal)
+      : { ring: spaceKeyring, scopeType: "space" as const, scopeId: spaceKeyring.spaceId };
+    const mappedScopeGoal = goalIdMap.get(targetOrigGoalId) ?? newRootGoalId;
+
     const newResId = crypto.randomUUID();
     resIdMap.set(r.id, newResId);
 
-    const decrypted = await spaceKeyring.decryptEpoch<DecryptedResourcePayload>(
+    const decrypted = await srcRing.decryptEpoch<DecryptedResourcePayload>(
       "resource",
       r.id,
       r.key_epoch,
       fromBase64(r.payload_ct_b64)
     );
-    const { keyEpoch, ciphertext } = await spaceKeyring.encryptCurrent(
+    const { keyEpoch, ciphertext } = await dstScope.ring.encryptCurrent(
       "resource",
       newResId,
       decrypted
     );
 
-    const mappedScopeGoal =
-      (r.scope_goal_id && goalIdMap.get(r.scope_goal_id)) ??
-      (r.produced_by_goal_id && goalIdMap.get(r.produced_by_goal_id)) ??
-      goalIdMap.get(skeleton.root_goal_id)!;
+    const mappedProducer =
+      r.produced_by_goal_id && goalIdMap.has(r.produced_by_goal_id)
+        ? goalIdMap.get(r.produced_by_goal_id)!
+        : null;
+    const shouldResetToNeeded = r.kind === "consumable" || mappedProducer !== null;
 
     newResources.push({
       id: newResId,
       scope_goal_id: mappedScopeGoal,
-      payload_scope: "space",
-      payload_scope_id: spaceKeyring.spaceId,
+      payload_scope: dstScope.scopeType,
+      payload_scope_id: dstScope.scopeId,
       kind: r.kind,
-      status: r.kind === "consumable" ? "needed" : r.status,
-      produced_by_goal_id:
-        r.produced_by_goal_id && goalIdMap.has(r.produced_by_goal_id)
-          ? goalIdMap.get(r.produced_by_goal_id)!
-          : null,
+      status: shouldResetToNeeded ? "needed" : r.status,
+      produced_by_goal_id: mappedProducer,
       key_epoch: keyEpoch,
       payload_ct_b64: toBase64(ciphertext),
     });
@@ -154,28 +205,35 @@ export async function buildEncryptedCloneBatch(
   // Clone agreed methods (active_required or completed -> reset to active_required).
   const methodIdMap = new Map<string, string>();
   const clonedMethods: CloneBatchRequestDto["methods"] = [];
+  const methodsByNewGoal = new Map<string, CloneBatchRequestDto["methods"]>();
   for (const m of skeleton.methods) {
-    if (!goalIdMap.has(m.goal_id)) continue;
+    const newGoalId = goalIdMap.get(m.goal_id);
+    if (!newGoalId) continue;
     if (m.status !== "active_required" && m.status !== "completed") continue;
+
+    const parentGoal = goalsById.get(m.goal_id);
+    const { ring } = parentGoal
+      ? requireGoalRing(parentGoal)
+      : { ring: spaceKeyring };
 
     const newMethodId = crypto.randomUUID();
     methodIdMap.set(m.id, newMethodId);
 
-    const decrypted = await spaceKeyring.decryptEpoch<DecryptedMethodPayload>(
+    const decrypted = await ring.decryptEpoch<DecryptedMethodPayload>(
       "method",
       m.id,
       m.key_epoch,
       fromBase64(m.payload_ct_b64)
     );
-    const { keyEpoch, ciphertext } = await spaceKeyring.encryptCurrent(
+    const { keyEpoch, ciphertext } = await ring.encryptCurrent(
       "method",
       newMethodId,
       decrypted
     );
 
-    clonedMethods.push({
+    const cloned: CloneBatchRequestDto["methods"][number] = {
       id: newMethodId,
-      goal_id: goalIdMap.get(m.goal_id)!,
+      goal_id: newGoalId,
       status: "active_required",
       no_resource_needed: m.no_resource_needed,
       estimated_minutes: m.estimated_minutes,
@@ -184,16 +242,25 @@ export async function buildEncryptedCloneBatch(
       sort_order: m.sort_order,
       key_epoch: keyEpoch,
       payload_ct_b64: toBase64(ciphertext),
-    });
+    };
+    clonedMethods.push(cloned);
+    const list = methodsByNewGoal.get(newGoalId);
+    if (list) list.push(cloned);
+    else methodsByNewGoal.set(newGoalId, [cloned]);
   }
 
-  // Clone method-resource links.
+  // Clone method-resource links (drop links pointing to unselected non-shared local resources).
   const mrrLinks: CloneBatchRequestDto["method_resource_links"] = [];
   const methodsWithResource = new Set<string>();
   for (const link of skeleton.method_resource_links) {
     const newMethodId = methodIdMap.get(link.method_id);
     if (!newMethodId) continue;
-    const mappedResId = resIdMap.get(link.resource_id) ?? link.resource_id;
+    const mapped = resIdMap.get(link.resource_id);
+    if (!mapped) {
+      const origRes = resourcesById.get(link.resource_id);
+      if (!origRes?.is_shared) continue;
+    }
+    const mappedResId = mapped ?? link.resource_id;
     mrrLinks.push({
       method_id: newMethodId,
       resource_id: mappedResId,
@@ -224,7 +291,8 @@ export async function buildEncryptedCloneBatch(
   const clonedGoals: CloneBatchRequestDto["goals"] = [];
   for (const g of selectedGoals) {
     const newGoalId = goalIdMap.get(g.id)!;
-    const decrypted = await spaceKeyring.decryptEpoch<DecryptedGoalPayload>(
+    const { ring } = requireGoalRing(g);
+    const decrypted = await ring.decryptEpoch<DecryptedGoalPayload>(
       "goal",
       g.id,
       g.key_epoch,
@@ -235,13 +303,13 @@ export async function buildEncryptedCloneBatch(
         ? { ...decrypted, title: `${decrypted.title}${opts.rootTitleSuffix}` }
         : decrypted;
 
-    const { keyEpoch, ciphertext } = await spaceKeyring.encryptCurrent(
+    const { keyEpoch, ciphertext } = await ring.encryptCurrent(
       "goal",
       newGoalId,
       nextPayload
     );
 
-    const goalMethods = clonedMethods.filter((m) => m.goal_id === newGoalId);
+    const goalMethods = methodsByNewGoal.get(newGoalId) ?? [];
     const satisfiesPublishStrict =
       goalMethods.length > 0 &&
       goalMethods.every((m) => m.no_resource_needed || methodsWithResource.has(m.id));
@@ -258,10 +326,13 @@ export async function buildEncryptedCloneBatch(
   }
 
   return {
-    goals: clonedGoals,
-    new_resources: newResources,
-    methods: clonedMethods,
-    method_resource_links: mrrLinks,
-    edges: clonedEdges,
+    newRootGoalId,
+    batch: {
+      goals: clonedGoals,
+      new_resources: newResources,
+      methods: clonedMethods,
+      method_resource_links: mrrLinks,
+      edges: clonedEdges,
+    },
   };
 }

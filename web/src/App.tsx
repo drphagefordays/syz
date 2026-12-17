@@ -1,9 +1,10 @@
 import * as Tooltip from "@radix-ui/react-tooltip";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { AuthScreen } from "./components/auth/AuthScreen.tsx";
 import { SpacesHome } from "./components/spaces/SpacesHome.tsx";
 import { SpaceShell } from "./components/spaces/SpaceShell.tsx";
+import { ErrorBoundary } from "./components/ui/ErrorBoundary.tsx";
 import { SyzLogo } from "./components/ui/SyzLogo.tsx";
 import { VaultProvider, useVault } from "./crypto/session.tsx";
 import { applyTheme, readInitialTheme, type SyzTheme } from "./lib/theme.ts";
@@ -32,9 +33,11 @@ function AppRouter() {
   const { status, pendingRecoveryKey } = useVault();
   const [theme, setTheme] = useState<SyzTheme>(readInitialTheme);
   const [pathname, setPathname] = useState(() => window.location.pathname);
+  const hasMountedTheme = useRef(false);
 
   useEffect(() => {
-    applyTheme(theme);
+    applyTheme(theme, hasMountedTheme.current);
+    hasMountedTheme.current = true;
   }, [theme]);
 
   useEffect(() => {
@@ -80,6 +83,7 @@ function AppRouter() {
   if (activeSpaceId) {
     return (
       <SpaceShell
+        key={activeSpaceId}
         spaceId={activeSpaceId}
         onBack={() => navigate("/")}
         theme={theme}
@@ -103,7 +107,9 @@ export function App() {
     <QueryClientProvider client={queryClient}>
       <Tooltip.Provider>
         <VaultProvider>
-          <AppRouter />
+          <ErrorBoundary title="Syz encountered a display error">
+            <AppRouter />
+          </ErrorBoundary>
         </VaultProvider>
       </Tooltip.Provider>
     </QueryClientProvider>

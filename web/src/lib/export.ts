@@ -131,7 +131,7 @@ export function buildFullSpaceExport(params: {
  * Sanitized pattern export ("Federalized User"):
  * Strips ALL UUIDs (replaces with opaque `g1/m1/r1` refs), ALL member aliases,
  * claims, custodians, `external_ref_url`, `notes` (which may hold operational details),
- * and excludes `restricted` goals by default so communities can safely share a
+ * and excludes `circle` and `restricted` goals so communities can safely share a
  * reusable TO / BY / USING strategy with another organization.
  */
 export function buildSanitizedPatternExport(params: {
@@ -142,7 +142,7 @@ export function buildSanitizedPatternExport(params: {
   links: ExportableLink[];
   edges: ExportableEdge[];
 }): SanitizedPatternExport {
-  const safeGoals = params.goals.filter((g) => g.visibility !== "restricted");
+  const safeGoals = params.goals.filter((g) => g.visibility === "space");
   const goalRefs = new Map<string, string>();
   safeGoals.forEach((g, idx) => goalRefs.set(g.id, `g${idx + 1}`));
 
@@ -170,7 +170,7 @@ export function buildSanitizedPatternExport(params: {
     format: "syz-pattern-v1",
     exportedAt: new Date().toISOString(),
     patternTitle: params.patternTitle,
-    note: "Sanitized Syz strategy pattern. Member aliases, IDs, claims, notes, vault URLs, and restricted goals have been stripped.",
+    note: "Sanitized Syz strategy pattern. Member aliases, IDs, claims, notes, vault URLs, and circle/restricted goals have been stripped.",
     goals: safeGoals.map((g) => ({
       ref: goalRefs.get(g.id)!,
       title: g.title,

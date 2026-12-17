@@ -8,11 +8,25 @@ import {
   wrapScopeKeyEnvelope,
 } from "@syz/crypto";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Check, Clock, Copy, Lock, LogOut, Moon, Plus, Sun, Ticket } from "lucide-react";
-import { useEffect, useState, type FormEvent } from "react";
+import {
+  Check,
+  Clock,
+  Copy,
+  Lock,
+  LogOut,
+  Moon,
+  Plus,
+  RefreshCw,
+  ShieldAlert,
+  Sun,
+  Ticket,
+  WifiOff,
+} from "lucide-react";
+import { useEffect, useMemo, useState, type FormEvent } from "react";
 import { api } from "../../api/client.ts";
 import type { DecryptedSpacePayload, SpaceSummaryDto } from "../../api/types.ts";
 import { useVault } from "../../crypto/session.tsx";
+import { copyToClipboard } from "../../lib/clipboard.ts";
 import { SYZ_GLOSSARY } from "../../lib/glossary.ts";
 import type { SyzTheme } from "../../lib/theme.ts";
 import { Badge, Button, Card, HelpTip, Input } from "../ui/Primitives.tsx";
@@ -29,7 +43,14 @@ export function SpacesHome({
   theme: SyzTheme;
   onToggleTheme: () => void;
 }) {
-  const { identity, loadSpaceKeyring, lockVault, signOut } = useVault();
+  const {
+    identity,
+    loadSpaceKeyring,
+    cacheSpacesList,
+    readCachedSpacesList,
+    lockVault,
+    signOut,
+  } = useVault();
   const qc = useQueryClient();
 
   const [spaceName, setSpaceName] = useState("");
@@ -39,58 +60,120 @@ export function SpacesHome({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [names, setNames] = useState<Record<string, DecryptedSpacePayload>>({});
+  const [namesReady, setNamesReady] = useState(false);
   const [safetyCodes, setSafetyCodes] = useState<Record<string, string>>({});
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [cachedSpaces, setCachedSpaces] = useState<SpaceSummaryDto[] | null>(null);
+  const [isOffline, setIsOffline] = useState(!navigator.onLine);
+
+  useEffect(() => {
+    const onOnline = () => setIsOffline(false);
+    const onOffline = () => setIsOffline(true);
+    window.addEventListener("online", onOnline);
+    window.addEventListener("offline", onOffline);
+    return () => {
+      window.removeEventListener("online", onOnline);
+      window.removeEventListener("offline", onOffline);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (initialInviteToken) setInviteInput(initialInviteToken);
+  }, [initialInviteToken]);
 
   const spacesQuery = useQuery({
     queryKey: ["spaces"],
     queryFn: api.spaces.list,
-    refetchInterval: 30_000,
+    enabled: !isOffline,
+    refetchInterval: (q) => {
+      if (isOffline) return false;
+      const hasPending = (q.state.data ?? []).some(
+        (s) => s.membership_status === "pending_approval"
+      );
+      return hasPending ? 30_000 : false;
+    },
   });
 
   useEffect(() => {
-    const list = spacesQuery.data;
-    if (!list || !identity) return;
+    if (spacesQuery.data) {
+      setCachedSpaces(spacesQuery.data);
+      void cacheSpacesList(spacesQuery.data);
+    } else if (isOffline || spacesQuery.isError) {
+      let cancelled = false;
+      void readCachedSpacesList().then((hit) => {
+        if (!cancelled && hit) setCachedSpaces(hit);
+      });
+      return () => {
+        cancelled = true;
+      };
+    }
+  }, [spacesQuery.data, spacesQuery.isError, isOffline, cacheSpacesList, readCachedSpacesList]);
+
+  const effectiveSpaces = useMemo(
+    () => spacesQuery.data ?? cachedSpaces ?? [],
+    [spacesQuery.data, cachedSpaces]
+  );
+
+  useEffect(() => {
+    if (!identity) return;
+    if (effectiveSpaces.length === 0) {
+      setNames({});
+      setSafetyCodes({});
+      setNamesReady(true);
+      return;
+    }
     let cancelled = false;
+    setNamesReady(false);
 
     (async () => {
       const nextNames: Record<string, DecryptedSpacePayload> = {};
       const nextCodes: Record<string, string> = {};
-      for (const s of list) {
-        if (s.membership_status === "pending_approval") {
-          nextCodes[s.space_id] = await computeSafetyCode({
-            spaceId: s.space_id,
-            encPubSpki: identity.encPubSpki,
-            sigPubSpki: identity.sigPubSpki,
-          });
-        } else if (s.payload_ct_b64 && s.key_epoch) {
-          try {
-            const { keyring } = await loadSpaceKeyring(s.space_id);
-            nextNames[s.space_id] = await keyring.decryptEpoch<DecryptedSpacePayload>(
-              "space",
-              s.space_id,
-              s.key_epoch,
-              fromBase64(s.payload_ct_b64)
-            );
-          } catch {
-            nextNames[s.space_id] = { name: "(Unable to decrypt)", description: "" };
+      await Promise.allSettled(
+        effectiveSpaces.map(async (s) => {
+          if (s.membership_status === "pending_approval") {
+            nextCodes[s.space_id] = await computeSafetyCode({
+              spaceId: s.space_id,
+              encPubSpki: identity.encPubSpki,
+              sigPubSpki: identity.sigPubSpki,
+            });
+          } else if (s.membership_status === "active") {
+            if (!s.payload_ct_b64 || !s.key_epoch) {
+              nextNames[s.space_id] = { name: "(Unnamed space)", description: "" };
+              return;
+            }
+            try {
+              const { keyring } = await loadSpaceKeyring(s.space_id);
+              if (!keyring.hasEpoch(s.key_epoch)) {
+                nextNames[s.space_id] = { name: "(Missing epoch key)", description: "" };
+                return;
+              }
+              nextNames[s.space_id] = await keyring.decryptEpoch<DecryptedSpacePayload>(
+                "space",
+                s.space_id,
+                s.key_epoch,
+                fromBase64(s.payload_ct_b64)
+              );
+            } catch {
+              nextNames[s.space_id] = { name: "(Unable to decrypt)", description: "" };
+            }
           }
-        }
-      }
+        })
+      );
       if (!cancelled) {
         setNames(nextNames);
         setSafetyCodes(nextCodes);
+        setNamesReady(true);
       }
     })();
 
     return () => {
       cancelled = true;
     };
-  }, [spacesQuery.data, identity, loadSpaceKeyring]);
+  }, [effectiveSpaces, identity, loadSpaceKeyring]);
 
   async function handleCreateSpace(e: FormEvent) {
     e.preventDefault();
-    if (!identity) return;
+    if (!identity || isOffline) return;
     setError(null);
     setBusy(true);
     try {
@@ -151,6 +234,7 @@ export function SpacesHome({
 
   async function handleClaimInvite(e: FormEvent) {
     e.preventDefault();
+    if (isOffline) return;
     setError(null);
     setBusy(true);
     try {
@@ -159,6 +243,9 @@ export function SpacesHome({
       const token = match?.[1] ?? trimmed;
       await api.invites.claim(token);
       setInviteInput("");
+      if (window.location.pathname.startsWith("/join/")) {
+        window.history.replaceState(null, "", "/");
+      }
       await qc.invalidateQueries({ queryKey: ["spaces"] });
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not claim invite");
@@ -171,16 +258,22 @@ export function SpacesHome({
     const code = safetyCodes[spaceId];
     if (!code) return;
     const msg = `Hi! I claimed your Syz invite and am waiting for steward approval. My safety code is: ${code}`;
-    await navigator.clipboard.writeText(msg);
-    setCopiedId(spaceId);
-    window.setTimeout(() => setCopiedId(null), 2500);
+    const ok = await copyToClipboard(msg);
+    if (ok) {
+      setCopiedId(spaceId);
+      window.setTimeout(() => setCopiedId(null), 2500);
+    } else {
+      setError("Clipboard blocked — please copy the safety code manually.");
+    }
   }
 
   const activeSpaces: SpaceSummaryDto[] = [];
   const pendingSpaces: SpaceSummaryDto[] = [];
-  for (const s of spacesQuery.data ?? []) {
+  const revokedSpaces: SpaceSummaryDto[] = [];
+  for (const s of effectiveSpaces) {
     if (s.membership_status === "active") activeSpaces.push(s);
     else if (s.membership_status === "pending_approval") pendingSpaces.push(s);
+    else if (s.membership_status === "revoked") revokedSpaces.push(s);
   }
 
   return (
@@ -197,28 +290,79 @@ export function SpacesHome({
           <Button variant="ghost" onClick={onToggleTheme} aria-label="Toggle theme">
             {theme === "dark" ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
           </Button>
-          <Button variant="ghost" onClick={lockVault}>
+          <Button variant="ghost" onClick={lockVault} aria-label="Lock vault">
             <Lock className="h-4 w-4" />
             <span className="hidden sm:inline">Lock</span>
           </Button>
-          <Button variant="ghost" onClick={signOut}>
+          <Button variant="ghost" onClick={signOut} aria-label="Sign out">
             <LogOut className="h-4 w-4" />
             <span className="hidden sm:inline">Sign out</span>
           </Button>
         </div>
       </header>
 
+      {isOffline && (
+        <div className="mb-4 flex items-center gap-2 rounded-xl border border-syz-amber/60 bg-syz-amber/10 px-4 py-2.5 text-xs text-syz-amberInk">
+          <WifiOff className="h-4 w-4 shrink-0 text-syz-amber" />
+          <span>
+            <strong>Offline.</strong> Showing previously cached spaces (read-only). Reconnect to
+            create or join a space.
+          </span>
+        </div>
+      )}
+
       {error && (
-        <div className="mb-4 rounded-lg border border-syz-magenta/60 bg-syz-magenta/10 px-4 py-2.5 text-xs text-syz-magentaInk">
+        <div
+          role="alert"
+          className="mb-4 rounded-lg border border-syz-magenta/60 bg-syz-magenta/10 px-4 py-2.5 text-xs text-syz-magentaInk"
+        >
           {error}
         </div>
       )}
 
+      {!isOffline && spacesQuery.isLoading && cachedSpaces === null && (
+        <Card className="mb-6 py-8 text-center text-xs text-syz-muted">
+          Loading your encrypted spaces…
+        </Card>
+      )}
+
+      {!isOffline && spacesQuery.isError && cachedSpaces === null && (
+        <Card className="mb-6 flex items-center justify-between gap-2 border-syz-magenta/60 text-xs text-syz-magentaInk">
+          <span role="alert">
+            {spacesQuery.error instanceof Error
+              ? spacesQuery.error.message
+              : "Could not load your spaces."}
+          </span>
+          <Button
+            variant="secondary"
+            className="px-2.5 py-1 text-xs"
+            onClick={() => void spacesQuery.refetch()}
+          >
+            <RefreshCw className="h-3.5 w-3.5" />
+            Retry
+          </Button>
+        </Card>
+      )}
+
       {pendingSpaces.length > 0 && (
         <section className="mb-8 space-y-3">
-          <h2 className="text-xs font-semibold uppercase tracking-wider text-syz-amber">
-            Waiting for steward approval
-          </h2>
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="text-xs font-semibold uppercase tracking-wider text-syz-amber">
+              Waiting for steward approval
+            </h2>
+            {!isOffline && (
+              <Button
+                variant="ghost"
+                className="px-2 py-1 text-xs"
+                onClick={() => void spacesQuery.refetch()}
+              >
+                <RefreshCw
+                  className={`h-3.5 w-3.5 ${spacesQuery.isFetching ? "animate-spin" : ""}`}
+                />
+                Refresh
+              </Button>
+            )}
+          </div>
           {pendingSpaces.map((s) => (
             <Card key={s.space_id} className="border-syz-amber/50">
               <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
@@ -234,7 +378,9 @@ export function SpacesHome({
                     the space to pick your alias.
                   </p>
                   <p className="flex items-center gap-1.5 font-mono text-xs tracking-wider text-syz-amberInk">
-                    <span>{safetyCodes[s.space_id] ?? "Computing safety code..."}</span>
+                    <span className="select-all">
+                      {safetyCodes[s.space_id] ?? "Computing safety code..."}
+                    </span>
                     <HelpTip content={SYZ_GLOSSARY.safetyCode} label="About safety code" />
                   </p>
                 </div>
@@ -269,7 +415,7 @@ export function SpacesHome({
                 >
                   <div className="flex items-start justify-between gap-2">
                     <h3 className="font-semibold text-syz-text">
-                      {info?.name ?? "Decrypting..."}
+                      {info?.name ?? (namesReady ? "(Unable to decrypt)" : "Decrypting…")}
                     </h3>
                     <Badge tone="cyan">{s.role}</Badge>
                   </div>
@@ -292,6 +438,21 @@ export function SpacesHome({
         </section>
       )}
 
+      {revokedSpaces.length > 0 && (
+        <section className="mb-8 space-y-2">
+          <h2 className="text-xs font-semibold uppercase tracking-wider text-syz-muted">
+            Ended memberships ({revokedSpaces.length})
+          </h2>
+          <Card className="flex items-start gap-2 border-syz-border text-xs text-syz-muted">
+            <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-syz-muted" />
+            <span>
+              Your membership in {revokedSpaces.length} space(s) was revoked or declined. Ask a
+              steward for a new one-time invite if you need to rejoin.
+            </span>
+          </Card>
+        </section>
+      )}
+
       <div className="grid gap-6 md:grid-cols-2">
         <Card>
           <h2 className="mb-3 flex items-center gap-2 text-sm font-semibold">
@@ -303,21 +464,27 @@ export function SpacesHome({
             <Input
               value={spaceName}
               onChange={(e) => setSpaceName(e.target.value)}
+              disabled={busy || isOffline}
+              aria-label="Space name"
               placeholder="Space name (encrypted)"
               required
             />
             <Input
               value={spaceDesc}
               onChange={(e) => setSpaceDesc(e.target.value)}
+              disabled={busy || isOffline}
+              aria-label="Space description"
               placeholder="Short description (optional, encrypted)"
             />
             <Input
               value={alias}
               onChange={(e) => setAlias(e.target.value)}
+              disabled={busy || isOffline}
+              aria-label="Your pseudonymous alias"
               placeholder="Your pseudonymous alias in this space"
               required
             />
-            <Button type="submit" className="w-full" disabled={busy}>
+            <Button type="submit" className="w-full" disabled={busy || isOffline}>
               Create encrypted space
             </Button>
           </form>
@@ -337,10 +504,12 @@ export function SpacesHome({
             <Input
               value={inviteInput}
               onChange={(e) => setInviteInput(e.target.value)}
+              disabled={busy || isOffline}
+              aria-label="Invite link or token"
               placeholder="https://.../join/... or token"
               required
             />
-            <Button type="submit" variant="secondary" className="w-full" disabled={busy}>
+            <Button type="submit" variant="secondary" className="w-full" disabled={busy || isOffline}>
               Claim invite
             </Button>
           </form>

@@ -14,8 +14,10 @@ import {
   Check,
   Copy,
   Download,
+  Pencil,
   RefreshCw,
   ShieldAlert,
+  Ticket,
   Trash2,
   UserCheck,
   UserMinus,
@@ -29,17 +31,20 @@ import type {
   DecryptedSpacePayload,
   KeyEnvelopeDto,
   MemberRole,
+  MembershipStatus,
   SpaceSummaryDto,
 } from "../../api/types.ts";
 import { useVault } from "../../crypto/session.tsx";
+import { copyToClipboard } from "../../lib/clipboard.ts";
 import { SYZ_GLOSSARY } from "../../lib/glossary.ts";
-import { Badge, Button, Card, HelpTip, Input } from "../ui/Primitives.tsx";
+import { Badge, Button, Card, ConfirmDialog, HelpTip, Input } from "../ui/Primitives.tsx";
 
 export function MembersPanel({
   space,
   spaceInfo,
   keyring,
   rawEnvelopes,
+  isOffline,
   onKeysRotated,
   onSpaceDeleted,
   onRecoveryKeyExported,
@@ -48,6 +53,7 @@ export function MembersPanel({
   spaceInfo: DecryptedSpacePayload | null;
   keyring: ScopeKeyring;
   rawEnvelopes: readonly KeyEnvelopeDto[];
+  isOffline: boolean;
   onKeysRotated: () => Promise<void>;
   onSpaceDeleted: () => void;
   onRecoveryKeyExported?: () => void;
@@ -60,25 +66,49 @@ export function MembersPanel({
   const [inviteRole, setInviteRole] = useState<MemberRole>("member");
   const [createdUrl, setCreatedUrl] = useState<string | null>(null);
   const [copiedUrl, setCopiedUrl] = useState(false);
-  const [historyFromToday, setHistoryFromToday] = useState(false);
+  const [copiedCodeId, setCopiedCodeId] = useState<string | null>(null);
+  const [expandedCodeIds, setExpandedCodeIds] = useState<Set<string>>(new Set());
+  const [historyFromTodayById, setHistoryFromTodayById] = useState<Record<string, boolean>>({});
   const [busy, setBusy] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [deleteReason, setDeleteReason] = useState("");
   const [exportedRecoveryKey, setExportedRecoveryKey] = useState<string | null>(null);
 
+  const [editingSpace, setEditingSpace] = useState(false);
+  const [spaceNameDraft, setSpaceNameDraft] = useState("");
+  const [spaceDescDraft, setSpaceDescDraft] = useState("");
+
+  const [confirmAction, setConfirmAction] = useState<
+    | { kind: "revoke"; membershipId: string; role: MemberRole; status: MembershipStatus; label: string }
+    | { kind: "demote"; membershipId: string; nextRole: MemberRole; label: string }
+    | { kind: "delete_space" }
+    | null
+  >(null);
+
   const [aliases, setAliases] = useState<Record<string, string>>({});
   const [inviteLabels, setInviteLabels] = useState<Record<string, string>>({});
+  const [unclaimedLabels, setUnclaimedLabels] = useState<Record<string, string>>({});
   const [mutualCodes, setMutualCodes] = useState<Record<string, string>>({});
 
   const membersQuery = useQuery({
     queryKey: ["memberships", space.space_id],
     queryFn: () => api.memberships.list(space.space_id),
+    enabled: !isOffline,
+    refetchOnMount: "always",
+    refetchInterval: isSteward && !isOffline ? 15_000 : false,
   });
 
   const approvalsQuery = useQuery({
     queryKey: ["approvals", space.space_id],
     queryFn: () => api.approvals.list(space.space_id),
+    enabled: !isOffline,
+  });
+
+  const invitesQuery = useQuery({
+    queryKey: ["invites", space.space_id],
+    queryFn: () => api.invites.list(space.space_id),
+    enabled: isSteward && !isOffline,
   });
 
   useEffect(() => {
@@ -91,57 +121,62 @@ export function MembersPanel({
       const nextLabels: Record<string, string> = {};
       const nextCodes: Record<string, string> = {};
 
-      for (const m of members) {
-        if (m.alias_ct_b64 && m.key_epoch && keyring.hasEpoch(m.key_epoch)) {
-          try {
-            const dec = await keyring.decryptEpoch<DecryptedAliasPayload>(
-              "membership_alias",
-              m.id,
-              m.key_epoch,
-              fromBase64(m.alias_ct_b64)
-            );
-            nextAliases[m.id] = dec.display_alias;
-          } catch {
-            nextAliases[m.id] = "(Unable to decrypt)";
+      await Promise.all(
+        members.map(async (m) => {
+          if (m.alias_ct_b64) {
+            if (m.key_epoch && keyring.hasEpoch(m.key_epoch)) {
+              try {
+                const dec = await keyring.decryptEpoch<DecryptedAliasPayload>(
+                  "membership_alias",
+                  m.id,
+                  m.key_epoch,
+                  fromBase64(m.alias_ct_b64)
+                );
+                nextAliases[m.id] = dec.display_alias;
+              } catch {
+                nextAliases[m.id] = "(Unable to decrypt)";
+              }
+            } else {
+              nextAliases[m.id] = "(Encrypted — older epoch)";
+            }
           }
-        }
-        if (
-          m.invite_id &&
-          m.invite_label_ct_b64 &&
-          m.invite_label_epoch &&
-          keyring.hasEpoch(m.invite_label_epoch)
-        ) {
-          try {
-            const dec = await keyring.decryptEpoch<DecryptedInviteLabel>(
-              "invite_label",
-              m.invite_id,
-              m.invite_label_epoch,
-              fromBase64(m.invite_label_ct_b64)
-            );
-            nextLabels[m.id] = dec.label;
-          } catch {
-            nextLabels[m.id] = "(Unable to decrypt label)";
+          if (m.invite_id && m.invite_label_ct_b64) {
+            if (m.invite_label_epoch && keyring.hasEpoch(m.invite_label_epoch)) {
+              try {
+                const dec = await keyring.decryptEpoch<DecryptedInviteLabel>(
+                  "invite_label",
+                  m.invite_id,
+                  m.invite_label_epoch,
+                  fromBase64(m.invite_label_ct_b64)
+                );
+                nextLabels[m.id] = dec.label;
+              } catch {
+                nextLabels[m.id] = "(Unable to decrypt label)";
+              }
+            } else {
+              nextLabels[m.id] = "(Encrypted — older epoch)";
+            }
           }
-        }
-        const memberEncPub = fromBase64(m.identity_enc_pub_b64);
-        const memberSigPub = fromBase64(m.identity_sig_pub_b64);
-        // Pending joiners do not yet hold steward public keys, so SpacesHome shows their
-        // single-party safety code; match it here so steward and joiner compare the same digits.
-        nextCodes[m.id] =
-          m.status === "pending_approval"
-            ? await computeSafetyCode({
-                spaceId: space.space_id,
-                encPubSpki: memberEncPub,
-                sigPubSpki: memberSigPub,
-              })
-            : await computeMutualSafetyCode({
-                spaceId: space.space_id,
-                aEncPubSpki: identity.encPubSpki,
-                aSigPubSpki: identity.sigPubSpki,
-                bEncPubSpki: memberEncPub,
-                bSigPubSpki: memberSigPub,
-              });
-      }
+          const memberEncPub = fromBase64(m.identity_enc_pub_b64);
+          const memberSigPub = fromBase64(m.identity_sig_pub_b64);
+          // Pending joiners do not yet hold steward public keys, so SpacesHome shows their
+          // single-party safety code; match it here so steward and joiner compare the same digits.
+          nextCodes[m.id] =
+            m.status === "pending_approval"
+              ? await computeSafetyCode({
+                  spaceId: space.space_id,
+                  encPubSpki: memberEncPub,
+                  sigPubSpki: memberSigPub,
+                })
+              : await computeMutualSafetyCode({
+                  spaceId: space.space_id,
+                  aEncPubSpki: identity.encPubSpki,
+                  aSigPubSpki: identity.sigPubSpki,
+                  bEncPubSpki: memberEncPub,
+                  bSigPubSpki: memberSigPub,
+                });
+        })
+      );
 
       if (!cancelled) {
         setAliases(nextAliases);
@@ -155,8 +190,41 @@ export function MembersPanel({
     };
   }, [membersQuery.data, identity, keyring, space.space_id]);
 
+  useEffect(() => {
+    const invites = invitesQuery.data;
+    if (!invites) return;
+    let cancelled = false;
+    (async () => {
+      const next: Record<string, string> = {};
+      await Promise.all(
+        invites.map(async (inv) => {
+          if (!keyring.hasEpoch(inv.key_epoch)) {
+            next[inv.id] = "(Encrypted — older epoch)";
+            return;
+          }
+          try {
+            const dec = await keyring.decryptEpoch<DecryptedInviteLabel>(
+              "invite_label",
+              inv.id,
+              inv.key_epoch,
+              fromBase64(inv.label_ct_b64)
+            );
+            next[inv.id] = dec.label;
+          } catch {
+            next[inv.id] = "(Unable to decrypt label)";
+          }
+        })
+      );
+      if (!cancelled) setUnclaimedLabels(next);
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [invitesQuery.data, keyring]);
+
   async function handleCreateInvite(e: FormEvent) {
     e.preventDefault();
+    if (isOffline) return;
     setError(null);
     setStatusMsg(null);
     setBusy(true);
@@ -173,6 +241,7 @@ export function MembersPanel({
       });
       setCreatedUrl(`${window.location.origin}${res.invite_path}`);
       setInviteLabel("");
+      await qc.invalidateQueries({ queryKey: ["invites", space.space_id] });
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to create invite");
     } finally {
@@ -180,8 +249,23 @@ export function MembersPanel({
     }
   }
 
+  async function handleRevokeInvite(inviteId: string) {
+    if (isOffline) return;
+    setError(null);
+    setBusy(true);
+    try {
+      await api.invites.revoke(space.space_id, inviteId);
+      await qc.invalidateQueries({ queryKey: ["invites", space.space_id] });
+      setStatusMsg("Invite revoked.");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to revoke invite");
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function handleApprove(membershipId: string, encPubB64: string) {
-    if (!identity) return;
+    if (!identity || isOffline) return;
     setError(null);
     setStatusMsg(null);
     setBusy(true);
@@ -189,7 +273,8 @@ export function MembersPanel({
       const spaceEnvs = rawEnvelopes.filter(
         (e) => e.scope_type === "space" && e.scope_id === space.space_id
       );
-      const epochsToWrap = historyFromToday ? [keyring.currentEpoch] : undefined;
+      const onlyCurrent = Boolean(historyFromTodayById[membershipId]);
+      const epochsToWrap = onlyCurrent ? [keyring.currentEpoch] : undefined;
       const volatileKeys = await unwrapSpaceEnvelopesForSteward(spaceEnvs, epochsToWrap);
       const recipientPub = fromBase64(encPubB64);
 
@@ -224,6 +309,7 @@ export function MembersPanel({
       );
       await qc.invalidateQueries({ queryKey: ["memberships", space.space_id] });
       await qc.invalidateQueries({ queryKey: ["space", space.space_id] });
+      await qc.invalidateQueries({ queryKey: ["invites", space.space_id] });
     } catch (err) {
       setError(err instanceof Error ? err.message : "Approval failed");
     } finally {
@@ -231,8 +317,68 @@ export function MembersPanel({
     }
   }
 
+  async function handleChangeRole(membershipId: string, currentRole: MemberRole, nextRole: MemberRole) {
+    if (isOffline || currentRole === nextRole) return;
+    if (currentRole === "steward" && nextRole !== "steward") {
+      setConfirmAction({
+        kind: "demote",
+        membershipId,
+        nextRole,
+        label: aliases[membershipId] ?? `Member ${membershipId.slice(0, 8)}`,
+      });
+      return;
+    }
+    setError(null);
+    setStatusMsg(null);
+    setBusy(true);
+    try {
+      await api.memberships.updateRole(space.space_id, membershipId, nextRole);
+      setStatusMsg(`Updated role to ${nextRole}.`);
+      await qc.invalidateQueries({ queryKey: ["memberships", space.space_id] });
+      await qc.invalidateQueries({ queryKey: ["space", space.space_id] });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to update role");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function executeDemoteSteward(membershipId: string, nextRole: MemberRole) {
+    if (isOffline) return;
+    setError(null);
+    setStatusMsg(null);
+    setBusy(true);
+    try {
+      const { keyEpoch, ciphertext } = await keyring.encryptCurrent(
+        "steward_approval",
+        membershipId,
+        { reason: `Demote steward to ${nextRole}` }
+      );
+      const res = await api.approvals.cast(space.space_id, {
+        action_type: "demote_steward",
+        target_id: membershipId,
+        new_role: nextRole,
+        key_epoch: keyEpoch,
+        reason_ct_b64: toBase64(ciphertext),
+      });
+      setConfirmAction(null);
+      setStatusMsg(
+        res.executed
+          ? `Steward demoted to ${nextRole} (quorum met).`
+          : `Demotion cosign recorded (${res.approvals_count}/${res.required_count}). A second steward must confirm.`
+      );
+      await qc.invalidateQueries({ queryKey: ["memberships", space.space_id] });
+      await qc.invalidateQueries({ queryKey: ["approvals", space.space_id] });
+      await qc.invalidateQueries({ queryKey: ["space", space.space_id] });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to submit demotion approval");
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function handleRotateEpoch() {
-    if (!identity || !membersQuery.data) return;
+    if (!identity || !membersQuery.data || isOffline) return;
     setError(null);
     setStatusMsg(null);
     setBusy(true);
@@ -269,7 +415,9 @@ export function MembersPanel({
         })),
       });
       await onKeysRotated();
-      setStatusMsg(`Rotated Space Key to epoch ${nextEpoch} for ${activeRecipients.length} active member(s).`);
+      setStatusMsg(
+        `Rotated Space Key to epoch ${nextEpoch} for ${activeRecipients.length} active member(s).`
+      );
     } catch (err) {
       setError(err instanceof Error ? err.message : "Epoch rotation failed");
     } finally {
@@ -278,7 +426,7 @@ export function MembersPanel({
   }
 
   async function handleReencryptSpace() {
-    if (!spaceInfo) return;
+    if (!spaceInfo || isOffline) return;
     setError(null);
     setBusy(true);
     try {
@@ -293,7 +441,9 @@ export function MembersPanel({
         prune_unused_epochs: true,
       });
       await onKeysRotated();
-      setStatusMsg(`Re-encrypted space metadata to epoch ${keyEpoch}. Pruned ${res.pruned_envelopes} unused envelope(s).`);
+      setStatusMsg(
+        `Re-encrypted space metadata to epoch ${keyEpoch}. Pruned ${res.pruned_envelopes} unused envelope(s).`
+      );
     } catch (err) {
       setError(err instanceof Error ? err.message : "Re-encryption failed");
     } finally {
@@ -301,12 +451,40 @@ export function MembersPanel({
     }
   }
 
-  async function handleRevoke(membershipId: string, role: MemberRole) {
+  async function handleSaveSpaceInfo(e: FormEvent) {
+    e.preventDefault();
+    if (!spaceNameDraft.trim() || isOffline) return;
     setError(null);
     setStatusMsg(null);
     setBusy(true);
     try {
-      if (role === "steward") {
+      const { keyEpoch, ciphertext } = await keyring.encryptCurrent("space", space.space_id, {
+        name: spaceNameDraft.trim(),
+        description: spaceDescDraft.trim(),
+      });
+      await api.keys.reencryptSpace(space.space_id, {
+        key_epoch: keyEpoch,
+        payload_ct_b64: toBase64(ciphertext),
+        prune_unused_epochs: false,
+      });
+      setEditingSpace(false);
+      await qc.invalidateQueries({ queryKey: ["space", space.space_id] });
+      await qc.invalidateQueries({ queryKey: ["spaces"] });
+      setStatusMsg("Space name and description updated.");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to update space details");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleRevoke(membershipId: string, role: MemberRole, status: MembershipStatus) {
+    if (isOffline) return;
+    setError(null);
+    setStatusMsg(null);
+    setBusy(true);
+    try {
+      if (role === "steward" && status === "active") {
         const { keyEpoch, ciphertext } = await keyring.encryptCurrent(
           "steward_approval",
           membershipId,
@@ -329,8 +507,13 @@ export function MembersPanel({
           res.orphaned_paramount_objections > 0
             ? ` Warning: ${res.orphaned_paramount_objections} open paramount objection(s) were held by this member.`
             : "";
-        setStatusMsg(`Member removed. Rotate the Space Key epoch to block future reads.${orphanNote}`);
+        setStatusMsg(
+          status === "pending_approval"
+            ? "Pending join request rejected."
+            : `Member removed. Rotate the Space Key epoch to block future reads.${orphanNote}`
+        );
       }
+      setConfirmAction(null);
       await qc.invalidateQueries({ queryKey: ["memberships", space.space_id] });
       await qc.invalidateQueries({ queryKey: ["approvals", space.space_id] });
       await qc.invalidateQueries({ queryKey: ["space", space.space_id] });
@@ -344,11 +527,12 @@ export function MembersPanel({
   async function handleExportRecoveryKey() {
     setError(null);
     setBusy(true);
+    let rawKey: Uint8Array | null = null;
     try {
       const volatileKeys = await unwrapSpaceEnvelopesForSteward(rawEnvelopes);
       const { raw, formatted } = await generateRecoveryKey();
+      rawKey = raw;
       const bundle = await exportSpaceRecoveryBundle(space.space_id, volatileKeys, raw);
-      raw.fill(0);
 
       const blob = new Blob([toBase64(bundle)], { type: "text/plain;charset=utf-8" });
       const url = URL.createObjectURL(blob);
@@ -362,12 +546,13 @@ export function MembersPanel({
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to export recovery bundle");
     } finally {
+      rawKey?.fill(0);
       setBusy(false);
     }
   }
 
-  async function handleDeleteSpaceCosign(e: FormEvent) {
-    e.preventDefault();
+  async function executeDeleteSpaceCosign() {
+    if (isOffline) return;
     setError(null);
     setBusy(true);
     try {
@@ -382,6 +567,7 @@ export function MembersPanel({
         key_epoch: keyEpoch,
         reason_ct_b64: toBase64(ciphertext),
       });
+      setConfirmAction(null);
       if (res.executed) {
         onSpaceDeleted();
       } else {
@@ -400,19 +586,40 @@ export function MembersPanel({
 
   const pending = (membersQuery.data ?? []).filter((m) => m.status === "pending_approval");
   const active = (membersQuery.data ?? []).filter((m) => m.status === "active");
-  const deleteApprovals = (approvalsQuery.data ?? []).filter(
-    (a) => a.action_type === "delete_space"
+  const allApprovals = approvalsQuery.data ?? [];
+  const deleteApprovals = allApprovals.filter((a) => a.action_type === "delete_space");
+  const otherApprovals = allApprovals.filter(
+    (a) =>
+      a.action_type === "remove_steward" ||
+      a.action_type === "demote_steward" ||
+      a.action_type === "shred_circle"
+  );
+  const nowMs = Date.now();
+  const activeInvites = (invitesQuery.data ?? []).filter(
+    (inv) => !inv.claimed_at && !inv.revoked_at && Date.parse(inv.expires_at) > nowMs
   );
 
   return (
     <div className="space-y-6">
+      {isOffline && (
+        <Card className="border-syz-amber/60 bg-syz-amber/10 py-4 text-xs text-syz-amberInk">
+          Offline read-only mode. Reconnect to manage members, invites, or key rotations.
+        </Card>
+      )}
       {error && (
-        <div className="rounded-lg border border-syz-magenta/60 bg-syz-magenta/10 px-4 py-2.5 text-xs text-syz-magentaInk">
+        <div
+          role="alert"
+          className="rounded-lg border border-syz-magenta/60 bg-syz-magenta/10 px-4 py-2.5 text-xs text-syz-magentaInk"
+        >
           {error}
         </div>
       )}
       {statusMsg && (
-        <div className="rounded-lg border border-syz-emerald/50 bg-syz-emerald/10 px-4 py-2.5 text-xs text-syz-emeraldInk">
+        <div
+          role="status"
+          aria-live="polite"
+          className="rounded-lg border border-syz-emerald/50 bg-syz-emerald/10 px-4 py-2.5 text-xs text-syz-emeraldInk"
+        >
           {statusMsg}
         </div>
       )}
@@ -429,13 +636,16 @@ export function MembersPanel({
               className="sm:col-span-1"
               value={inviteLabel}
               onChange={(e) => setInviteLabel(e.target.value)}
+              disabled={busy || isOffline}
+              aria-label="Steward invite label"
               placeholder="Steward label (e.g. Alex from garden)"
               required
             />
             <select
               value={inviteRole}
               onChange={(e) => setInviteRole(e.target.value as MemberRole)}
-              className="rounded-lg border border-syz-border bg-syz-bg px-3 py-2 text-sm text-syz-text"
+              disabled={busy || isOffline}
+              className="rounded-lg border border-syz-border-strong bg-syz-bg px-3 py-2 text-sm text-syz-text"
               aria-label="Invited role"
             >
               <option value="member">Member</option>
@@ -443,7 +653,7 @@ export function MembersPanel({
               <option value="observer">Observer</option>
               <option value="steward">Steward</option>
             </select>
-            <Button type="submit" disabled={busy}>
+            <Button type="submit" disabled={busy || isOffline}>
               Generate link
             </Button>
           </form>
@@ -456,9 +666,13 @@ export function MembersPanel({
                 variant="secondary"
                 className="px-3 py-1.5 text-xs"
                 onClick={async () => {
-                  await navigator.clipboard.writeText(createdUrl);
-                  setCopiedUrl(true);
-                  window.setTimeout(() => setCopiedUrl(false), 2000);
+                  const ok = await copyToClipboard(createdUrl);
+                  if (ok) {
+                    setCopiedUrl(true);
+                    window.setTimeout(() => setCopiedUrl(false), 2000);
+                  } else {
+                    setError("Clipboard blocked — please select and copy the link manually.");
+                  }
                 }}
               >
                 {copiedUrl ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
@@ -466,61 +680,139 @@ export function MembersPanel({
               </Button>
             </div>
           )}
+
+          {activeInvites.length > 0 && (
+            <div className="space-y-2 border-t border-syz-border pt-3">
+              <h3 className="flex items-center gap-1.5 text-xs font-semibold text-syz-muted">
+                <Ticket className="h-3.5 w-3.5 text-syz-amber" />
+                Active unclaimed invites ({activeInvites.length})
+              </h3>
+              <div className="space-y-1.5">
+                {activeInvites.map((inv) => (
+                  <div
+                    key={inv.id}
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-syz-border bg-syz-bg px-3 py-2 text-xs"
+                  >
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-medium text-syz-text">
+                        {unclaimedLabels[inv.id] ?? "Decrypting…"}
+                      </span>
+                      <Badge tone="neutral">{inv.role}</Badge>
+                      <span className="text-[11px] text-syz-muted">
+                        Expires {new Date(inv.expires_at).toLocaleString()}
+                      </span>
+                    </div>
+                    <Button
+                      variant="ghost"
+                      className="px-2 py-1 text-[11px] text-syz-magenta"
+                      disabled={busy || isOffline}
+                      onClick={() => void handleRevokeInvite(inv.id)}
+                    >
+                      Revoke
+                    </Button>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
         </Card>
       )}
 
       {isSteward && pending.length > 0 && (
         <Card className="space-y-3 border-syz-amber/50">
-          <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <h2 className="flex items-center gap-2 text-sm font-semibold text-syz-amberInk">
               <UserCheck className="h-4 w-4 text-syz-amber" />
               Pending approval ({pending.length})
             </h2>
-            <label className="flex items-center gap-2 text-xs text-syz-muted">
-              <input
-                type="checkbox"
-                checked={historyFromToday}
-                onChange={(e) => setHistoryFromToday(e.target.checked)}
-                className="accent-syz-cyan"
-              />
-              History from today only (wrap only epoch {keyring.currentEpoch})
-              <HelpTip content={SYZ_GLOSSARY.historyFromToday} label="About History from today only" />
-            </label>
+            <HelpTip content={SYZ_GLOSSARY.historyFromToday} label="About History from today only" />
           </div>
-          {pending.map((m) => (
-            <div
-              key={m.id}
-              className="flex flex-col gap-2 rounded-lg border border-syz-border bg-syz-bg p-3 sm:flex-row sm:items-center sm:justify-between"
-            >
-              <div className="space-y-0.5">
-                <div className="flex items-center gap-2">
-                  <span className="text-sm font-medium">
-                    {inviteLabels[m.id] ?? "Labeled invite"}
-                  </span>
-                  <Badge tone="amber">{m.role}</Badge>
+          {pending.map((m) => {
+            const label = inviteLabels[m.id] ?? "Labeled invite";
+            const onlyToday = Boolean(historyFromTodayById[m.id]);
+            return (
+              <div
+                key={m.id}
+                className="flex flex-col gap-3 rounded-lg border border-syz-border bg-syz-bg p-3 sm:flex-row sm:items-center sm:justify-between"
+              >
+                <div className="space-y-1">
+                  <div className="flex items-center gap-2">
+                    <span className="text-sm font-medium">{label}</span>
+                    <Badge tone="amber">{m.role}</Badge>
+                  </div>
+                  <p className="flex flex-wrap items-center gap-1.5 font-mono text-[11px] text-syz-muted">
+                    <span className="select-all">Safety code: {mutualCodes[m.id] ?? "…"}</span>
+                    <HelpTip content={SYZ_GLOSSARY.safetyCode} label="About safety code" />
+                  </p>
+                  <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-syz-muted">
+                    <input
+                      type="checkbox"
+                      checked={onlyToday}
+                      onChange={(e) =>
+                        setHistoryFromTodayById((prev) => ({
+                          ...prev,
+                          [m.id]: e.target.checked,
+                        }))
+                      }
+                      className="accent-syz-cyan"
+                    />
+                    History from today only (epoch {keyring.currentEpoch} only)
+                  </label>
                 </div>
-                <p className="flex items-center gap-1.5 font-mono text-[11px] text-syz-muted">
-                  <span>Safety code: {mutualCodes[m.id] ?? "..."}</span>
-                  <HelpTip content={SYZ_GLOSSARY.safetyCode} label="About safety code" />
-                </p>
+                <div className="flex shrink-0 gap-2">
+                  <Button
+                    className="px-3 py-1.5 text-xs"
+                    disabled={busy || isOffline}
+                    onClick={() => handleApprove(m.id, m.identity_enc_pub_b64)}
+                  >
+                    Approve & wrap keys
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    className="px-2 py-1.5 text-xs text-syz-magenta"
+                    disabled={busy || isOffline}
+                    onClick={() =>
+                      setConfirmAction({
+                        kind: "revoke",
+                        membershipId: m.id,
+                        role: m.role,
+                        status: m.status,
+                        label,
+                      })
+                    }
+                  >
+                    Reject
+                  </Button>
+                </div>
               </div>
-              <div className="flex gap-2">
-                <Button
-                  className="px-3 py-1.5 text-xs"
-                  disabled={busy}
-                  onClick={() => handleApprove(m.id, m.identity_enc_pub_b64)}
-                >
-                  Approve & wrap keys
-                </Button>
-                <Button
-                  variant="ghost"
-                  className="px-2 py-1.5 text-xs text-syz-magenta"
-                  disabled={busy}
-                  onClick={() => handleRevoke(m.id, m.role)}
-                >
-                  Reject
-                </Button>
+            );
+          })}
+        </Card>
+      )}
+
+      {isSteward && otherApprovals.length > 0 && (
+        <Card className="space-y-2 border-syz-amber/50 text-xs">
+          <h2 className="flex items-center gap-2 text-sm font-semibold text-syz-amberInk">
+            <ShieldAlert className="h-4 w-4 text-syz-amber" />
+            Pending steward quorum approvals ({otherApprovals.length})
+          </h2>
+          {otherApprovals.map((a) => (
+            <div
+              key={a.id}
+              className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-syz-border bg-syz-bg px-3 py-2"
+            >
+              <div className="flex flex-wrap items-center gap-2">
+                <Badge tone="amber">{a.action_type.replace(/_/g, " ")}</Badge>
+                <span className="text-syz-text">
+                  Target: {aliases[a.target_id] ?? a.target_id.slice(0, 8)}
+                </span>
+                <span className="text-syz-muted">
+                  cosigned by {aliases[a.steward_membership_id] ?? a.steward_membership_id.slice(0, 8)}
+                </span>
               </div>
+              <span className="text-[11px] text-syz-muted">
+                Expires {new Date(a.expires_at).toLocaleString()}
+              </span>
             </div>
           ))}
         </Card>
@@ -529,59 +821,159 @@ export function MembersPanel({
       <Card className="space-y-3">
         <h2 className="text-sm font-semibold">Active members ({active.length})</h2>
         <div className="divide-y divide-syz-border">
-          {active.map((m) => (
-            <div key={m.id} className="flex flex-wrap items-center justify-between gap-2 py-2.5">
-              <div>
-                <div className="flex items-center gap-2">
-                  <span className="text-sm font-medium">
-                    {aliases[m.id] ?? "Pending alias setup"}
-                    {m.id === space.membership_id ? " (you)" : ""}
-                  </span>
-                  <Badge tone={m.role === "steward" ? "cyan" : "neutral"}>{m.role}</Badge>
-                </div>
-                <p className="flex flex-wrap items-center gap-1 text-[11px] text-syz-muted">
-                  <span>
-                    Last active: {m.last_seen_day} · Mutual code:{" "}
-                    <span className="font-mono">{mutualCodes[m.id]?.slice(0, 14) ?? "..."}…</span>
-                  </span>
-                  <HelpTip content={SYZ_GLOSSARY.mutualCode} label="About mutual safety code" />
-                </p>
-              </div>
-              {isSteward && m.id !== space.membership_id && (
-                <div className="flex items-center gap-2">
-                  {m.role !== "steward" && (
-                    <Button
-                      variant="secondary"
-                      className="px-2.5 py-1 text-xs"
-                      disabled={busy}
-                      onClick={async () => {
-                        await api.memberships.updateRole(space.space_id, m.id, "steward");
-                        await qc.invalidateQueries({ queryKey: ["memberships", space.space_id] });
-                        await qc.invalidateQueries({ queryKey: ["space", space.space_id] });
-                      }}
+          {active.map((m) => {
+            const displayAlias = aliases[m.id] ?? "Pending alias setup";
+            const fullCode = mutualCodes[m.id] ?? "";
+            const isExpanded = expandedCodeIds.has(m.id);
+            return (
+              <div key={m.id} className="flex flex-wrap items-center justify-between gap-2 py-2.5">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2">
+                    <span className="text-sm font-medium">
+                      {displayAlias}
+                      {m.id === space.membership_id ? " (you)" : ""}
+                    </span>
+                    <Badge tone={m.role === "steward" ? "cyan" : "neutral"}>{m.role}</Badge>
+                  </div>
+                  <p className="flex flex-wrap items-center gap-1 text-[11px] text-syz-muted">
+                    <span>Last active: {m.last_seen_day} · Mutual code:</span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setExpandedCodeIds((prev) => {
+                          const next = new Set(prev);
+                          if (next.has(m.id)) next.delete(m.id);
+                          else next.add(m.id);
+                          return next;
+                        })
+                      }
+                      className="break-all font-mono text-left hover:text-syz-cyan"
+                      title={isExpanded ? "Collapse mutual safety code" : "Show full mutual safety code"}
                     >
-                      Make steward
-                    </Button>
-                  )}
-                  <Button
-                    variant="ghost"
-                    className="px-2.5 py-1 text-xs text-syz-magenta"
-                    disabled={busy}
-                    onClick={() => handleRevoke(m.id, m.role)}
-                  >
-                    <UserMinus className="h-3.5 w-3.5" />
-                    Remove
-                  </Button>
+                      {fullCode
+                        ? isExpanded
+                          ? fullCode
+                          : `${fullCode.slice(0, 14)}…`
+                        : "…"}
+                    </button>
+                    {fullCode && isExpanded && (
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          const ok = await copyToClipboard(fullCode);
+                          if (ok) {
+                            setCopiedCodeId(m.id);
+                            window.setTimeout(() => setCopiedCodeId(null), 2000);
+                          }
+                        }}
+                        className="inline-flex items-center gap-0.5 text-syz-cyan hover:underline"
+                      >
+                        {copiedCodeId === m.id ? (
+                          <Check className="h-3 w-3" />
+                        ) : (
+                          <Copy className="h-3 w-3" />
+                        )}
+                        {copiedCodeId === m.id ? "Copied" : "Copy"}
+                      </button>
+                    )}
+                    <HelpTip content={SYZ_GLOSSARY.mutualCode} label="About mutual safety code" />
+                  </p>
                 </div>
-              )}
-            </div>
-          ))}
+                {isSteward && m.id !== space.membership_id && (
+                  <div className="flex items-center gap-2">
+                    <select
+                      value={m.role}
+                      disabled={busy || isOffline}
+                      aria-label={`Role for ${displayAlias}`}
+                      onChange={(e) =>
+                        void handleChangeRole(m.id, m.role, e.target.value as MemberRole)
+                      }
+                      className="rounded-lg border border-syz-border-strong bg-syz-bg px-2 py-1 text-xs text-syz-text"
+                    >
+                      <option value="member">member</option>
+                      <option value="coordinator">coordinator</option>
+                      <option value="observer">observer</option>
+                      <option value="steward">steward</option>
+                    </select>
+                    <Button
+                      variant="ghost"
+                      className="px-2.5 py-1 text-xs text-syz-magenta"
+                      disabled={busy || isOffline}
+                      onClick={() =>
+                        setConfirmAction({
+                          kind: "revoke",
+                          membershipId: m.id,
+                          role: m.role,
+                          status: m.status,
+                          label: displayAlias,
+                        })
+                      }
+                    >
+                      <UserMinus className="h-3.5 w-3.5" />
+                      Remove
+                    </Button>
+                  </div>
+                )}
+              </div>
+            );
+          })}
         </div>
       </Card>
 
       {isSteward && (
         <Card className="space-y-4 border-syz-border">
-          <h2 className="text-sm font-semibold">Encryption keys & stewardship</h2>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="text-sm font-semibold">Encryption keys & stewardship</h2>
+            {spaceInfo && !editingSpace && (
+              <Button
+                variant="ghost"
+                className="px-2 py-1 text-xs"
+                disabled={busy || isOffline}
+                onClick={() => {
+                  setSpaceNameDraft(spaceInfo.name);
+                  setSpaceDescDraft(spaceInfo.description);
+                  setEditingSpace(true);
+                }}
+              >
+                <Pencil className="h-3.5 w-3.5" />
+                Rename space
+              </Button>
+            )}
+          </div>
+
+          {editingSpace && (
+            <form
+              onSubmit={handleSaveSpaceInfo}
+              className="space-y-2 rounded-lg border border-syz-border bg-syz-bg p-3"
+            >
+              <Input
+                value={spaceNameDraft}
+                onChange={(e) => setSpaceNameDraft(e.target.value)}
+                aria-label="Space name"
+                placeholder="Space name (encrypted)"
+                required
+              />
+              <Input
+                value={spaceDescDraft}
+                onChange={(e) => setSpaceDescDraft(e.target.value)}
+                aria-label="Space description"
+                placeholder="Short description (optional)"
+              />
+              <div className="flex justify-end gap-2">
+                <Button
+                  variant="ghost"
+                  className="px-2.5 py-1 text-xs"
+                  onClick={() => setEditingSpace(false)}
+                >
+                  Cancel
+                </Button>
+                <Button type="submit" className="px-3 py-1 text-xs" disabled={busy || isOffline}>
+                  Save space details
+                </Button>
+              </div>
+            </form>
+          )}
+
           <p className="text-xs text-syz-muted">
             Current Space Key epoch: <strong>{keyring.currentEpoch}</strong> (epochs held locally:{" "}
             {keyring.listEpochs().join(", ")}). Rotate after removing a member so they cannot
@@ -589,14 +981,14 @@ export function MembersPanel({
           </p>
           <div className="flex flex-wrap gap-2">
             <div className="inline-flex items-center gap-1">
-              <Button variant="secondary" disabled={busy} onClick={handleRotateEpoch}>
+              <Button variant="secondary" disabled={busy || isOffline} onClick={handleRotateEpoch}>
                 <RefreshCw className="h-4 w-4" />
                 Rotate Space Key epoch
               </Button>
               <HelpTip content={SYZ_GLOSSARY.rotateEpoch} label="About rotating Space Key epoch" />
             </div>
             <div className="inline-flex items-center gap-1">
-              <Button variant="secondary" disabled={busy} onClick={handleReencryptSpace}>
+              <Button variant="secondary" disabled={busy || isOffline} onClick={handleReencryptSpace}>
                 Re-encrypt metadata & prune unused epochs
               </Button>
               <HelpTip content={SYZ_GLOSSARY.pruneEpochs} label="About pruning unused epochs" />
@@ -606,13 +998,18 @@ export function MembersPanel({
                 <Download className="h-4 w-4" />
                 Export offline Space Recovery Key
               </Button>
-              <HelpTip content={SYZ_GLOSSARY.spaceRecoveryKey} label="About offline Space Recovery Key" />
+              <HelpTip
+                content={SYZ_GLOSSARY.spaceRecoveryKey}
+                label="About offline Space Recovery Key"
+              />
             </div>
           </div>
           {exportedRecoveryKey && (
             <div className="rounded-lg border border-syz-amber/50 bg-syz-amber/10 p-3 text-xs text-syz-amberInk">
-              <p className="font-semibold">Store this decryption key separately from the downloaded file:</p>
-              <p className="mt-1 font-mono select-all break-all">{exportedRecoveryKey}</p>
+              <p className="font-semibold">
+                Store this decryption key separately from the downloaded file:
+              </p>
+              <p className="mt-1 select-all break-all font-mono">{exportedRecoveryKey}</p>
               <p className="mt-1 opacity-85">
                 Rotate and re-export if anyone holding a copy is ever removed from the space.
               </p>
@@ -634,14 +1031,23 @@ export function MembersPanel({
                 {Math.min(2, space.active_steward_count)}
               </p>
             )}
-            <form onSubmit={handleDeleteSpaceCosign} className="mt-2 flex flex-col gap-2 sm:flex-row">
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (!deleteReason.trim() || isOffline) return;
+                setConfirmAction({ kind: "delete_space" });
+              }}
+              className="mt-2 flex flex-col gap-2 sm:flex-row"
+            >
               <Input
                 value={deleteReason}
                 onChange={(e) => setDeleteReason(e.target.value)}
+                disabled={busy || isOffline}
+                aria-label="Reason for deleting space"
                 placeholder="Reason for deleting space (encrypted)"
                 required
               />
-              <Button type="submit" variant="danger" disabled={busy}>
+              <Button type="submit" variant="danger" disabled={busy || isOffline}>
                 <Trash2 className="h-4 w-4" />
                 {space.active_steward_count >= 2 ? "Cosign delete space" : "Delete space"}
               </Button>
@@ -649,6 +1055,61 @@ export function MembersPanel({
           </div>
         </Card>
       )}
+
+      <ConfirmDialog
+        open={confirmAction !== null}
+        onOpenChange={(next) => {
+          if (!next) setConfirmAction(null);
+        }}
+        title={
+          confirmAction?.kind === "delete_space"
+            ? "Delete this space?"
+            : confirmAction?.kind === "demote"
+              ? "Demote steward?"
+              : confirmAction?.status === "pending_approval"
+                ? "Reject join request?"
+                : "Remove member?"
+        }
+        description={
+          confirmAction?.kind === "delete_space"
+            ? space.active_steward_count >= 2
+              ? `Cast your cosign to permanently delete "${spaceInfo?.name ?? "this space"}"? Once a second steward confirms, all data is erased.`
+              : `Permanently delete "${spaceInfo?.name ?? "this space"}" and all encrypted goals, methods, and resources? This cannot be undone.`
+            : confirmAction?.kind === "demote"
+              ? `Submit a quorum approval to demote "${confirmAction.label}" from steward to ${confirmAction.nextRole}?`
+              : confirmAction?.status === "pending_approval"
+                ? `Reject the pending join request for "${confirmAction.label}"? They will not receive any space keys.`
+                : confirmAction?.role === "steward"
+                  ? `Submit a steward-removal cosign for "${confirmAction.label}"? Rotate the Space Key epoch after removal.`
+                  : `Remove "${confirmAction?.label ?? "this member"}" from the space? Remember to rotate the Space Key epoch afterward.`
+        }
+        confirmLabel={
+          confirmAction?.kind === "delete_space"
+            ? space.active_steward_count >= 2
+              ? "Cosign deletion"
+              : "Delete permanently"
+            : confirmAction?.kind === "demote"
+              ? "Submit demotion"
+              : confirmAction?.status === "pending_approval"
+                ? "Reject"
+                : "Remove"
+        }
+        busy={busy}
+        onConfirm={() => {
+          if (!confirmAction) return;
+          if (confirmAction.kind === "revoke") {
+            return handleRevoke(
+              confirmAction.membershipId,
+              confirmAction.role,
+              confirmAction.status
+            );
+          }
+          if (confirmAction.kind === "demote") {
+            return executeDemoteSteward(confirmAction.membershipId, confirmAction.nextRole);
+          }
+          return executeDeleteSpaceCosign();
+        }}
+      />
     </div>
   );
 }
