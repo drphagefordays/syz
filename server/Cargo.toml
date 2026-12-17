@@ -38,6 +38,9 @@ uuid = { version = "1.12", features = ["v4", "serde"] }
 webauthn-rs = { version = "0.5", features = ["danger-allow-state-serialisation", "conditional-ui", "resident-key-support"] }
 webauthn-rs-proto = "0.5"
 
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+
 [profile.release]
 lto = true
 codegen-units = 1

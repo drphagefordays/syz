@@ -174,9 +174,28 @@ pub async fn restore_item(
     };
 
     if affected == 0 {
-        return Err(ApiError::NotFound(
-            "Deleted item not found, or its parent goal is still in the trash".to_string(),
-        ));
+        // Distinguish "parent still in the trash" (actionable) from "not found".
+        let in_trash: bool = match entity_type.as_str() {
+            "method" => sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM methods WHERE id = $1 AND space_id = $2 AND deleted_at IS NOT NULL)",
+            ),
+            "resource" => sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM resources WHERE id = $1 AND space_id = $2 AND deleted_at IS NOT NULL)",
+            ),
+            _ => sqlx::query_scalar("SELECT false WHERE $1::uuid IS NOT NULL AND $2::uuid IS NOT NULL"),
+        }
+        .bind(entity_id)
+        .bind(space_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .unwrap_or(false);
+        if in_trash {
+            return Err(ApiError::conflict(
+                "PARENT_IN_TRASH",
+                "Restore the parent goal first",
+            ));
+        }
+        return Err(ApiError::NotFound("Deleted item not found".to_string()));
     }
 
     recompute_space_readiness(&mut tx, space_id).await?;

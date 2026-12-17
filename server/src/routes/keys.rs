@@ -217,6 +217,12 @@ pub async fn rotate_epoch(
             .bind(space_id)
             .execute(&mut *tx)
             .await?;
+            // M11: rotating the space key also rotates the anonymous-stub salt, so
+            // stub ids cannot be correlated across a membership change.
+            sqlx::query("SELECT syz_rotate_stub_salt($1)")
+                .bind(space_id)
+                .execute(&mut *tx)
+                .await?;
         }
         ScopeType::Circle => {
             sqlx::query(

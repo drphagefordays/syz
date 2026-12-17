@@ -7,13 +7,18 @@
 -- the database layer. Row security cannot restrict columns, so a trigger
 -- rejects changes to governance columns unless the caller is an active
 -- steward. SECURITY DEFINER helpers (claim, remove access) run as the owner
--- role and are trusted (current_user differs from session_user there).
+-- role and are trusted (current_user differs from session_user there), as is
+-- direct maintenance by a superuser.
 -- ---------------------------------------------------------------------------
 CREATE OR REPLACE FUNCTION syz_guard_membership_update()
 RETURNS trigger
 LANGUAGE plpgsql SET search_path = public, pg_temp AS $$
 BEGIN
-  IF current_user IS DISTINCT FROM session_user THEN
+  -- Trusted contexts: SECURITY DEFINER helpers (current_user is their owner)
+  -- and maintenance by a superuser / BYPASSRLS role (e.g. psql as the owner).
+  IF current_user IS DISTINCT FROM session_user
+     OR EXISTS (SELECT 1 FROM pg_roles r
+                WHERE r.rolname = current_user AND (r.rolsuper OR r.rolbypassrls)) THEN
     RETURN NEW;
   END IF;
   IF NEW.id IS DISTINCT FROM OLD.id
@@ -195,3 +200,19 @@ BEGIN
     EXECUTE format('GRANT EXECUTE ON FUNCTION %s TO syz_app', f.sig);
   END LOOP;
 END $$;
+
+-- ---------------------------------------------------------------------------
+-- M11: the anonymous-stub salt never rotated. syz_app has no privilege on
+-- spaces.stub_salt (it must stay secret), so rotation goes through a
+-- steward-only SECURITY DEFINER helper called on every space key rotation.
+-- ---------------------------------------------------------------------------
+CREATE OR REPLACE FUNCTION syz_rotate_stub_salt(p_space_id uuid)
+RETURNS void
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
+BEGIN
+  PERFORM syz_assert_space_context(p_space_id, true);
+  UPDATE spaces SET stub_salt = gen_random_bytes(32) WHERE id = p_space_id;
+END;
+$$;
+REVOKE ALL ON FUNCTION syz_rotate_stub_salt(uuid) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION syz_rotate_stub_salt(uuid) TO syz_app;
