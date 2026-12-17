@@ -25,7 +25,7 @@ import {
 import { useEffect, useMemo, useState, type FormEvent } from "react";
 import { api } from "../../api/client.ts";
 import type { DecryptedSpacePayload, SpaceSummaryDto } from "../../api/types.ts";
-import { useVault } from "../../crypto/session.tsx";
+import { PENDING_INVITE_KEY, useVault } from "../../crypto/session.tsx";
 import { copyToClipboard } from "../../lib/clipboard.ts";
 import { SYZ_GLOSSARY } from "../../lib/glossary.ts";
 import type { SyzTheme } from "../../lib/theme.ts";
@@ -255,11 +255,17 @@ export function SpacesHome({
     setBusy(true);
     try {
       const trimmed = inviteInput.trim();
-      const match = trimmed.match(/\/join\/([^/?#]+)/);
-      const token = match?.[1] ?? trimmed;
+      // Accepts a full link (`/join/#token`, legacy `/join/token`) or a bare token.
+      const match = trimmed.match(/\/join\/?#?([^/?#\s]+)/);
+      const token = match?.[1] ?? trimmed.replace(/^#/, "");
       await api.invites.claim(token);
       setInviteInput("");
-      if (window.location.pathname.startsWith("/join/")) {
+      try {
+        window.sessionStorage.removeItem(PENDING_INVITE_KEY);
+      } catch {
+        // Storage unavailable
+      }
+      if (window.location.pathname.startsWith("/join")) {
         window.history.replaceState(null, "", "/");
       }
       await qc.invalidateQueries({ queryKey: ["spaces"] });

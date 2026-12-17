@@ -110,7 +110,10 @@ export async function decryptGraphSnapshot(
   const methods: DecryptedMethod[] = await Promise.all(
     snapshot.methods.map(async (m) => {
       const parent = goalsById.get(m.goal_id);
-      const ring = parent ? ringForGoal(parent) : spaceKeyring;
+      // H-4: a method inherits its goal's key scope. If the goal is not visible we do not
+      // know that scope, so never guess the Space Key (that would mis-bind the AAD scope
+      // and leak "decrypt attempts" across scopes); show it as locked instead.
+      const ring = parent ? ringForGoal(parent) : null;
       let payload: DecryptedMethodPayload = {
         title: ring ? "(Encrypted — missing epoch key)" : "(Missing circle key)",
         description: "",

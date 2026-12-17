@@ -461,8 +461,8 @@ export function AuthScreen({
                       className="text-xs font-medium text-syz-muted"
                       htmlFor="opt-pw"
                     >
-                      Optional unlock passphrase (recommended — quickest way to unlock after refresh
-                      or idle lock)
+                      Optional fallback passphrase (only needed if your Passkey cannot unlock the
+                      vault on this browser)
                     </label>
                     <HelpTip content={SYZ_GLOSSARY.passphrase} label="About unlock passphrase" />
                   </div>

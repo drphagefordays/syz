@@ -77,7 +77,7 @@ export interface MemberKeyInput {
 }
 
 /** Drops per-user browser state that would reveal activity to the next person on the device (M-8). */
-function wipeLocalTraces(): void {
+function wipeLocalTraces(opts?: { keepPendingInvite?: boolean }): void {
   try {
     const doomed: string[] = [];
     for (let i = 0; i < window.localStorage.length; i++) {
@@ -85,7 +85,7 @@ function wipeLocalTraces(): void {
       if (k?.startsWith(LAST_VISIT_PREFIX)) doomed.push(k);
     }
     for (const k of doomed) window.localStorage.removeItem(k);
-    window.sessionStorage.removeItem(PENDING_INVITE_KEY);
+    if (!opts?.keepPendingInvite) window.sessionStorage.removeItem(PENDING_INVITE_KEY);
   } catch {
     // Storage unavailable (private mode); nothing to wipe
   }
@@ -427,7 +427,8 @@ export function VaultProvider({ children }: { children: ReactNode }) {
           setServerReachable(true);
           // M-7: an expired/foreign session must not leave the previous user's cached
           // ciphertext (snapshots, envelopes, pins) for whoever signs in next.
-          wipeLocalTraces();
+          // Keep a just-opened invite link: the visitor is about to sign in to claim it.
+          wipeLocalTraces({ keepPendingInvite: true });
           try {
             await getCache().wipeAll();
           } catch {

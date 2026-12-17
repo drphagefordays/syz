@@ -139,7 +139,9 @@ pub async fn create_invite(
 
     tx.commit().await?;
 
-    let invite_path = format!("/join/{token}");
+    // M-8: the token travels in the URL fragment, which browsers never send to the
+    // server (no access logs, proxies or Referer headers see it).
+    let invite_path = format!("/join/#{token}");
     Ok((
         StatusCode::CREATED,
         Json(CreateInviteResponse {
