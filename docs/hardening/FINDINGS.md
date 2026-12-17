@@ -6,92 +6,101 @@ not tracked here except where a backend change pairs with them.
 
 Status: ✓ fixed · ◐ partly fixed (see note) · ○ open · ✗ not fixed by design (see note)
 
+Final pass (2026-12-17): every row below has a status. Server tests: 42 Rust tests
+(10 unit, 27 HTTP in `server/tests/http_security.rs`, 5 milestone). Crypto: 35 tests
+(`packages/crypto/test/*.test.ts`). Web: 14 tests. UX audit `e2e/audit-ux.mjs`: 17/17
+against this branch with default rate limits.
+
+Format versions written now (all readers still accept v1, so existing data keeps working):
+payload v2, envelope v2, identity backup v2, recovery bundle v2, safety code v2. Safety
+codes change for everyone once deployed, so members comparing codes must both be updated.
+
 ## Backend — Critical
 | ID | Finding | Status | Fix / test |
 |----|---------|--------|------------|
-| C1 | `record_activity` hardcodes visibility='space'; restricted UUIDs + actor ids leak via GET /activity | | |
-| C2 | `circle_memberships` lacks composite FKs; `approve_membership` inserts unvalidated `target_circle_ids`; `syz_is_in_circle` ignores space | | |
-| C3 | PG16 SELECT policy makes `DELETE FROM key_envelopes` delete 0 rows; select policy ignores circle membership | | |
-| C4 | Revoked steward breaks `INNER JOIN signer_sm` in `list_my_envelopes`; revoked members' objections hidden | | |
-| C5 | `soft_delete_objection` has no author check / audit / trash | | |
-| C6 | `clone_batch` skips resource RLS & batch-reference checks; cycle-check bypass; 409/500 reachability oracle | | |
-| C7 | `create_objection` doesn't verify target; auto-route ignores is_restricted; no payload_scope | | |
-| C8 | `purge_item` deletes live rows, no steward-or-creator check | | |
-| C9 | `init-roles.sql` hardcodes password; compose doesn't pass `SYZ_APP_DB_PASSWORD` to postgres | | |
+| C1 | `record_activity` hardcodes visibility='space'; restricted UUIDs + actor ids leak via GET /activity | ✓ | Activity rows carry the scope of their entity (goal visibility/circle) via `syz_record_activity`; RLS filters `GET /activity`; 0005 backfills old rows. Test: `c1_activity_of_restricted_goal_is_hidden_from_outsiders` |
+| C2 | `circle_memberships` lacks composite FKs; `approve_membership` inserts unvalidated `target_circle_ids`; `syz_is_in_circle` ignores space | ✓ | Composite `(space_id, id)` keys/FKs on circle memberships; approve, invites, objections and circle-member routes reject ids from other spaces; `syz_is_in_circle` checks the space. Test: `c2_foreign_circle_ids_are_rejected` |
+| C3 | PG16 SELECT policy makes `DELETE FROM key_envelopes` delete 0 rows; select policy ignores circle membership | ✓ | Envelope deletion through SECURITY DEFINER `syz_remove_member_access`/`syz_shred_circle`; circle envelopes need circle membership to be read. Test: `c3_removing_circle_member_deletes_their_circle_envelopes` |
+| C4 | Revoked steward breaks `INNER JOIN signer_sm` in `list_my_envelopes`; revoked members' objections hidden | ✓ | `syz_list_my_envelopes` LEFT JOINs the signer and returns `wrapped_by_status`; revoked members' objections stay visible. Test: `c4_envelopes_from_revoked_signers_stay_listable` |
+| C5 | `soft_delete_objection` has no author check / audit / trash | ✓ | Objection delete is author-only (or steward), audited, and goes to trash. Test: `c5_h4_members_cannot_delete_or_rewrite_others_objections` |
+| C6 | `clone_batch` skips resource RLS & batch-reference checks; cycle-check bypass; 409/500 reachability oracle | ✓ | `clone_batch` validates every reference (batch or visible shared resource), same-epoch scopes, size limits, unique ids, post-insert cycle check (409), uniform 404s. Test: `c6_clone_batch_rejects_references_outside_batch_and_visibility` |
+| C7 | `create_objection` doesn't verify target; auto-route ignores is_restricted; no payload_scope | ✓ | Target must be visible; objection pinned to the goal's circle; `payload_scope` stored. Test: `c7_objection_on_invisible_target_is_not_found` |
+| C8 | `purge_item` deletes live rows, no steward-or-creator check | ✓ | Purge only for trashed items, steward or creator, via definer helpers. Test: `c8_purge_refuses_live_goals_and_non_creators` |
+| C9 | `init-roles.sql` hardcodes password; compose doesn't pass `SYZ_APP_DB_PASSWORD` to postgres | ✓ | `server/scripts/init-roles.sh` reads `SYZ_APP_DB_PASSWORD` (psql `\gexec`, `%L` quoting); compose passes it. Test: CI init step; quoting checked manually with quotes/semicolons in the password |
 
 ## Backend — High
 | ID | Finding | Status | Fix / test |
 |----|---------|--------|------------|
-| H1 | `reencrypt_space_and_prune` NOT EXISTS omits tables, soft-deleted rows, scope filter; no graph lock | | |
-| H2 | `rotate_epoch` recipients unvalidated (omit/foreign/revoked/duplicate → 500; non-member steward rotates circle) | | |
-| H3 | Sharing a restricted goal's resource keeps/returns `scope_goal_id`/`produced_by_goal_id` | | |
-| H4 | Any member overwrites objection payload; no state machine; client-controlled `review_due_at` | | |
-| H5 | Quorum races (no lock), stale votes count, only RemoveSteward cleans up, DemoteSteward new_role unbound, target unvalidated, steward promote/invite bypass | | |
-| H6 | `restore_item` skips produced_by / incoming / restricted edges; methods/resources no parent checks | | |
-| H7 | Shred/purge 500 (CHECK on local resources), include_deleted missing for circle goals, orphaned objections | | |
-| H8 | No rate limiting; no cleanup of expired challenges/sessions | | |
-| H9 | Challenge DELETE inside tx → replay after failed verify; passkeys select lacks FOR UPDATE | | |
-| H10 | `Option<Option<T>>` can't clear nullable fields; capacity_min/max in separate statements | | |
-| H11 | SECURITY DEFINER graph helpers don't assert `p_space_id = syz_current_space_id()`; O(V²) HashSet per node | | |
-| H12 | App holds superuser `SYZ_MIGRATION_DATABASE_URL`; no `rolsuper/rolbypassrls` startup assert | | |
-| H13 | `initial_member_ids`, `membership_id`, `parent_circle_id`, envelope scope/suite/epoch not validated | | |
-| H14 | Draft→Archived→Active bypasses publish-strict; dropping last method leaves Active goal Ready; Completed while ObjectionHeld/BlockedUpstream | | |
+| H1 | `reencrypt_space_and_prune` NOT EXISTS omits tables, soft-deleted rows, scope filter; no graph lock | ✓ | `syz_prune_space_epochs` checks every ciphertext table incl. soft-deleted rows, without RLS, under the graph lock. Test: `h1_prune_keeps_epochs_still_used_by_trashed_rows` |
+| H2 | `rotate_epoch` recipients unvalidated (omit/foreign/revoked/duplicate → 500; non-member steward rotates circle) | ✓ | Rotation recipients must equal the active members (space) or circle members (circle), no duplicates/foreign ids; only a circle member may rotate a circle. Test: `h2_rotation_must_cover_exactly_the_active_members` |
+| H3 | Sharing a restricted goal's resource keeps/returns `scope_goal_id`/`produced_by_goal_id` | ✓ | Invisible `scope_goal_id`/`produced_by_goal_id` redacted in lists and graph; sharing clears a restricted scope goal. Test: `h3_l5_sharing_drops_restricted_scope_goal_and_404s_when_missing` |
+| H4 | Any member overwrites objection payload; no state machine; client-controlled `review_due_at` | ✓ | Objection state machine, author-only payload edits, server-bounded `review_due_at`. Test: `c5_h4_members_cannot_delete_or_rewrite_others_objections` |
+| H5 | Quorum races (no lock), stale votes count, only RemoveSteward cleans up, DemoteSteward new_role unbound, target unvalidated, steward promote/invite bypass | ✓ | Approvals locked FOR UPDATE, only active stewards' votes count, cleanup for every action, demote binds `new_role`, `promote_steward` action, steward invites/approvals need quorum (web casts the cosign). Test: `h5_steward_invites_need_quorum_once_two_stewards_exist` |
+| H6 | `restore_item` skips produced_by / incoming / restricted edges; methods/resources no parent checks | ✓ | Restore checks parents, produced-by/incoming edges for cycles and visibility; 409 `PARENT_IN_TRASH`. Test: `h6_m13_trash_restore_checks_parents_and_lists_payload_scope` |
+| H7 | Shred/purge 500 (CHECK on local resources), include_deleted missing for circle goals, orphaned objections | ✓ | Shred/purge through definer helpers that delete dependents first, see trashed circle goals, and clean orphaned objections. Test: `h7_shredding_goal_with_local_resources_succeeds_and_needs_creator_or_steward` |
+| H8 | No rate limiting; no cleanup of expired challenges/sessions | ✓ | Per-IP + global fixed-window limits on register/login/claim (429 + Retry-After), outstanding-challenge cap, cleanup task every 10 min. Tests: `h8_unauthenticated_auth_endpoints_are_rate_limited`, rate-limiter unit test |
+| H9 | Challenge DELETE inside tx → replay after failed verify; passkeys select lacks FOR UPDATE | ✓ | Challenge consumed in its own statement before verification (no replay after a failed verify); passkey row `FOR UPDATE`. Test: exercised by the e2e audit sign-up/login flows (a replay test needs a real authenticator) |
+| H10 | `Option<Option<T>>` can't clear nullable fields; capacity_min/max in separate statements | ✓ | `double_option` (absent = keep, null = clear) on nullable fields of goals, methods, resources, objections, contributions; capacity bounds in one UPDATE. Test: `h10_m7_nullable_fields_clear_and_bad_references_are_not_500` |
+| H11 | SECURITY DEFINER graph helpers don't assert `p_space_id = syz_current_space_id()`; O(V²) HashSet per node | ✓ | Definer graph helpers call `syz_assert_space_context`; readiness walk uses a generation-stamped visited array (no per-node HashSet). Test: covered by every graph test (helpers raise on a foreign space) |
+| H12 | App holds superuser `SYZ_MIGRATION_DATABASE_URL`; no `rolsuper/rolbypassrls` startup assert | ✓ | `syz-server migrate` subcommand + compose `migrate` service; `serve` refuses a superuser/BYPASSRLS role and drops the owner URL. Test: startup check (log line), `docker compose --profile full config` |
+| H13 | `initial_member_ids`, `membership_id`, `parent_circle_id`, envelope scope/suite/epoch not validated | ✓ | Ids and envelope shape/suite/epoch validated (`check_envelope_shape`, `ensure_active_memberships`, circle/parent checks). Tests: `c2_…`, `h2_…`, `h10_m7_…` |
+| H14 | Draft→Archived→Active bypasses publish-strict; dropping last method leaves Active goal Ready; Completed while ObjectionHeld/BlockedUpstream | ✓ | Archived→Active re-runs publish rules; dropping the last method recomputes readiness; Completed refused while ObjectionHeld/BlockedUpstream. Test: `h14_lifecycle_cannot_bypass_publish_or_objections` |
 
 ## Backend — Medium / Low
 | ID | Finding | Status | Fix / test |
 |----|---------|--------|------------|
-| M1 | `memberships_update_self_or_steward` lets a member edit own `role`/`status` at DB layer; helpers lack REVOKE FROM PUBLIC | | |
-| M2 | No Origin / Sec-Fetch-Site CSRF check; no `__Host-` cookie; `SYZ_COOKIE_SECURE` defaults false | | |
-| M3 | GET /objections mutates DB (marks overdue) | | |
-| M4 | `update_backups` lacks step-up auth and size bounds; `decode_b64` unbounded | | |
-| M5 | Missing `Cache-Control: no-store` on /api, HSTS, CORP, X-Robots-Tag; unused camera=(self); SPA fallback serves 200 for missing /api/* and /assets/* | | |
-| — | webauthn `user_verification`: set Required explicitly (defense in depth) | | |
-| M6 | Unbounded batch arrays / SELECTs, N+1 loops, no Timeout/ConcurrencyLimit layers | | |
-| M7 | Unmapped SQLSTATEs → 500 (FK existence oracle) | | |
-| M8 | TOCTOU between epoch check and `lock_space_graph` | | |
-| M9 | 32-bit `hashtext` advisory lock key | | |
-| M10 | Docker/CI supply chain: lockfile fallbacks, unpinned images/actions, no `permissions`, no audit jobs, compose hardening | | |
-| M11 | `downstream_impact` counts hidden descendants; stub_salt never rotates; stub `is_done` ignores resource availability | | |
-| M12 | Only SIGINT handled (no SIGTERM graceful shutdown) | | |
-| M13 | `list_trash` omits payload_scope / payload_scope_id | | |
-| M14 | `change_goal_visibility` doesn't verify all children re-encrypted or `expected_version` | | |
-| M15 | `upsert_contribution` skips transitions, allows dropped/superseded methods, doesn't lock capacity, can't clear note_ct | | |
-| M16 | Test gaps: no HTTP-level tests for keys/memberships/approvals/circles/trash/clone/objections/auth/activity | | |
-| L1 | `logout` 401 on expired cookie instead of clearing | | |
-| L2 | `register_finish` leaks raw webauthn-rs error | | |
-| L3 | `auth::me` opens a tx for one SELECT | | |
-| L4 | `promote_to_goal` forces Restricted for Circle-visible goals | | |
-| L5 | `share_resource` returns 409 instead of 404 when missing | | |
-| L6 | `get_upstream_skeleton` CTE differs from `syz_has_unreadable_upstream` | | |
-| L7 | Several DELETE handlers return 204 on 0 rows | | |
-| L8 | `syz_claim_invite` misleading for revoked members; `perform_revoke` leaves restricted circle_memberships | | |
-| L9 | `shred_method`/`shred_resource` allow any member; unused Cargo deps (hex, tower, axum/macros, tower-http/limit) | | |
+| M1 | `memberships_update_self_or_steward` lets a member edit own `role`/`status` at DB layer; helpers lack REVOKE FROM PUBLIC | ✓ | 0006: trigger blocks role/status/identity edits unless active steward; policy WITH CHECK; PUBLIC EXECUTE revoked on all definer functions; restrictive writer policies block observers. Test: `m1_members_cannot_self_promote_and_observers_cannot_write` |
+| M2 | No Origin / Sec-Fetch-Site CSRF check; no `__Host-` cookie; `SYZ_COOKIE_SECURE` defaults false | ✓ | Sec-Fetch-Site/Origin check on writes; `__Host-syz_session` over https; Secure derived from the RP origin. Test: `m2_cross_site_writes_are_rejected` |
+| M3 | GET /objections mutates DB (marks overdue) | ✓ | `GET /objections` no longer writes; overdue is derived at read time. Test: `m3_listing_objections_is_read_only` |
+| M4 | `update_backups` lacks step-up auth and size bounds; `decode_b64` unbounded | ✓ | Backup update needs a passkey session < 10 min old; bounded base64 decoding everywhere. Test: `m4_backup_update_requires_recent_passkey_session` |
+| M5 | Missing `Cache-Control: no-store` on /api, HSTS, CORP, X-Robots-Tag; unused camera=(self); SPA fallback serves 200 for missing /api/* and /assets/* | ✓ | no-store on /api, HSTS (https), CORP, X-Robots-Tag, Permissions-Policy camera=(); JSON 404 for unknown /api and missing assets. Test: `m5_api_headers_and_unknown_routes` |
+| — | webauthn `user_verification`: set Required explicitly (defense in depth) | ✓ | `UserVerificationPolicy::Required` set explicitly for registration and login. Test: e2e audit (virtual authenticator with UV) |
+| M6 | Unbounded batch arrays / SELECTs, N+1 loops, no Timeout/ConcurrencyLimit layers | ✓ | Batch limits (clone 200/1000/5000/2000, re-encrypt 500), 4 MiB body limit, 30 s request timeout, 256-request concurrency cap, 15 s statement timeout. Test: no dedicated test (limits are constants; c6 exercises the clone path) |
+| M7 | Unmapped SQLSTATEs → 500 (FK existence oracle) | ✓ | SQLSTATE map: 23503→404, 23514/23502/22023/22P02→400, 40001/40P01/55P03→409 retry, 57014→503. Test: `h10_m7_nullable_fields_clear_and_bad_references_are_not_500` |
+| M8 | TOCTOU between epoch check and `lock_space_graph` | ✓ | Graph lock taken before the epoch check in write paths. Test: no dedicated race test |
+| M9 | 32-bit `hashtext` advisory lock key | ✓ | Advisory lock key is 64-bit `hashtextextended`. Test: code-level (no collision test) |
+| M10 | Docker/CI supply chain: lockfile fallbacks, unpinned images/actions, no `permissions`, no audit jobs, compose hardening | ✓ | Images pinned by digest, actions by SHA, `permissions: contents: read`, `--frozen-lockfile`/`--locked`, audit job, compose cap_drop/no-new-privileges/read_only, HEALTHCHECK. Test: CI + `docker compose --profile full config -q` |
+| M11 | `downstream_impact` counts hidden descendants; stub_salt never rotates; stub `is_done` ignores resource availability | ✓ | Impact counts only space-visible descendants; stub salt rotates with the space key (`syz_rotate_stub_salt`); stub "done" needs an available resource. Test: `h2_…` asserts the salt changed |
+| M12 | Only SIGINT handled (no SIGTERM graceful shutdown) | ✓ | SIGTERM + Ctrl-C graceful shutdown, pool closed. Test: manual |
+| M13 | `list_trash` omits payload_scope / payload_scope_id | ✓ | Trash list returns `payload_scope`, `payload_scope_id`, `parent_goal_id`; web picks the key by scope. Test: `h6_m13_…` |
+| M14 | `change_goal_visibility` doesn't verify all children re-encrypted or `expected_version` | ✓ | Visibility change must re-encrypt every method/local resource incl. trashed ones and every contribution note; `expected_version`; each row checked. Test: `m14_visibility_change_must_reencrypt_trashed_children_and_check_version` |
+| M15 | `upsert_contribution` skips transitions, allows dropped/superseded methods, doesn't lock capacity, can't clear note_ct | ✓ | Contribution transition table, closed methods refused, method row FOR UPDATE, note clearable with null. Test: `m15_cannot_commit_to_dropped_method` |
+| M16 | Test gaps: no HTTP-level tests for keys/memberships/approvals/circles/trash/clone/objections/auth/activity | ✓ | 27 HTTP tests in `server/tests/http_security.rs` against FORCE-RLS Postgres with the `syz_app` role |
+| L1 | `logout` 401 on expired cookie instead of clearing | ✓ | Logout without a valid session clears both cookie names. Test: `l1_logout_with_expired_session_clears_cookie` |
+| L2 | `register_finish` leaks raw webauthn-rs error | ✓ | Generic "Passkey verification failed". Test: none (needs authenticator) |
+| L3 | `auth::me` opens a tx for one SELECT | ✓ | `/me` reads without a transaction. Test: covered by m4/l1 flows |
+| L4 | `promote_to_goal` forces Restricted for Circle-visible goals | ✓ | Promote mirrors the goal tier (Circle vs Restricted). Test: no dedicated test |
+| L5 | `share_resource` returns 409 instead of 404 when missing | ✓ | Share answers 404 when missing. Test: `h3_l5_…` |
+| L6 | `get_upstream_skeleton` CTE differs from `syz_has_unreadable_upstream` | ✓ | Upstream skeleton uses the same relation as `syz_has_unreadable_upstream`. Test: no dedicated test |
+| L7 | Several DELETE handlers return 204 on 0 rows | ✓ | DELETE handlers 404 on zero rows. Test: `l7_deleting_missing_rows_is_404` |
+| L8 | `syz_claim_invite` misleading for revoked members; `perform_revoke` leaves restricted circle_memberships | ✓ | Re-claim after revoke resets to pending with the new role; revoke removes circle memberships. Tests: `l8_revoked_member_can_claim_a_fresh_invite`, `c3_…` |
+| L9 | `shred_method`/`shred_resource` allow any member; unused Cargo deps (hex, tower, axum/macros, tower-http/limit) | ✓ | Shred via helpers (creator or steward); unused deps removed. Test: `h7_…` (non-creator member gets 403) |
 
 ## Crypto
 | ID | Finding | Status | Fix / test |
 |----|---------|--------|------------|
-| C-1 | Envelope signer verified against server-supplied key; no TOFU pin / self-key / role check | | |
-| H-1 | Recipient `identity_enc_pub` unpinned on wrap | | |
-| H-2 | No envelope binding / monotonic epoch checks; one bad envelope aborts keyring load | | |
-| H-3 | Payload AAD omits scopeType/scopeId/version/parent/visibility; approvals use membership/space as entityId | | |
-| H-4 | `?? spaceKeyring` fallback in graph decrypt | | |
-| H-5 | Empty/short HKDF IKM accepted | | |
-| H-6 | Identity backups not bound to user_id; restored pubkeys not checked | | |
-| H-7 | PBKDF2 310k, no versioned header, no NFC, silent <12-char drop, passphrase recommended over PRF | | |
-| H-8 | No rotation prompt after revoke; no circle rotation UI; stale member list on rotate | | |
-| H-9 | `lockVault()` leaves pendingRecoveryKey, query cache, URL | | |
-| M-1/M-2 | Envelope HKDF omits ephPub/recipientPub; `|`-joined framing; `deriveBackupKek` fallthrough | | |
-| M-3 | PRF enabled without results.first → dead end (updateBackups never called) | | |
-| M-4 | Incomplete zeroization; PKCS#8 strings in JS | | |
-| M-5/M-6 | No forward secrecy (manual rotation only); recovery bundle lacks cipherSuite/schema validation + restore UI | | |
-| M-7 | `${spaceId}:snapshot` shared across users; poisoned `dbPromise` | | |
-| M-8 | `syz-last-visit-*` survives sign-out; idle timer vs OS sleep; no cross-tab lock; invite token in URL path | | |
-| M-9 | Safety codes ~79.7-bit, single SHA-256, SPKI not validated | | |
-| M-10 | `secret-guard.ts` O(N²) ReDoS; misses recovery key / modern token formats | | |
-| L-1 | uint32 % 10000 modulo bias (negligible) | | |
-| L-2 | `padPayload` no MAX cap; random trailing pad bytes | | |
-| L-3 | `ScopeKeyring.setKey` no epoch/algorithm validation, silent overwrite | | |
-| L-4 | `signOut` awaits logout before `clearVolatileKeys`; P1363 + tagLength docs; compareBytes not constant-time | | |
-| I-1 | Multi-writer AES-GCM 2^32 random-nonce bound | | |
-| I-2 | Web-delivered E2EE trust model; PWA autoUpdate | | |
-| I-3 | Crypto test gaps (IndexedDbKeyCache, padPayload, delimiter injection, tampered envelopes, empty IKM, recovery bundle, secret-guard) | | |
+| C-1 | Envelope signer verified against server-supplied key; no TOFU pin / self-key / role check | ✓ | Vault pins each signer's key on first use (IndexedDB), rejects envelopes whose signer key changed, and requires self-wrapped envelopes to carry the account's own key (verified at unlock). Role is still taken from the server (see note). Tests: `packages/crypto/test/hardening.test.ts` envelope tests; e2e audit end to end |
+| H-1 | Recipient `identity_enc_pub` unpinned on wrap | ✓ | Member keys pinned on first sight; approve, add-to-circle and rotate refuse members whose keys changed and raise a warning. Test: e2e audit (approve/rotate paths) |
+| H-2 | No envelope binding / monotonic epoch checks; one bad envelope aborts keyring load | ✓ | Space/recipient/suite/scope checked before unwrap (`expected`), bad envelopes skipped and reported, per-scope epoch high-water mark warns on rollback, only verified envelopes reach re-wrap. Test: `H-2 / M-1 envelopes v2` suite |
+| H-3 | Payload AAD omits scopeType/scopeId/version/parent/visibility; approvals use membership/space as entityId | ◐ | Payload v2 AAD binds scope type/id and an optional context; approval rationales bound to `action:approver`. Row version/parent are NOT bound (server-side version bumps without re-encryption would break reads); replay of an older ciphertext of the same row remains possible. Test: `H-3 payload v2 AAD binds scope and context` |
+| H-4 | `?? spaceKeyring` fallback in graph decrypt | ✓ | Methods whose goal is not visible are shown locked, never tried with the Space Key. Test: typecheck + e2e graph checks |
+| H-5 | Empty/short HKDF IKM accepted | ✓ | HKDF IKM ≥ 32 bytes, salt ≥ 16, non-empty info. Test: `H-5 HKDF input validation` |
+| H-6 | Identity backups not bound to user_id; restored pubkeys not checked | ✓ | Backup v2 AAD binds the user id; restore checks public keys equal the account's and private/public consistency. Test: `binds backups to the user id and checks restored keys` |
+| H-7 | PBKDF2 310k, no versioned header, no NFC, silent <12-char drop, passphrase recommended over PRF | ✓ | v2 header (KDF id + iterations), PBKDF2-SHA256 600k (OWASP 2023), NFC, 12-code-point floor enforced in the library (no silent drop), copy no longer recommends passphrase over Passkey. Test: `uses a versioned PBKDF2 header…` |
+| H-8 | No rotation prompt after revoke; no circle rotation UI; stale member list on rotate | ✓ | Rotate-now prompt after removing a member (space) and a circle member (circle); circle key rotation action; rotation uses a freshly fetched roster with pin checks. Test: e2e audit + typecheck (no automated UI test for the prompt) |
+| H-9 | `lockVault()` leaves pendingRecoveryKey, query cache, URL | ✓ | Lock clears keys, pending recovery key, the React Query cache and URL tokens, and locks other tabs. Test: e2e offline-unlock check still passes |
+| M-1/M-2 | Envelope HKDF omits ephPub/recipientPub; pipe-joined framing; `deriveBackupKek` fallthrough | ✓ | Envelope v2 HKDF info = framed(ephPub, recipientPub); all v2 AAD/signature inputs length-prefixed; explicit KDF dispatch (no fallthrough). v1 still readable. Tests: `M-1/M-2 framing`, `H-2 / M-1 envelopes v2` (incl. legacy v1 unwrap) |
+| M-3 | PRF enabled without results.first → dead end (updateBackups never called) | ✓ | If the authenticator reports PRF enabled without output, one follow-up assertion evaluates PRF and uploads a PRF backup; PRF outputs < 32 bytes ignored. Test: e2e (all audit users got a v2 PRF backup) |
+| M-4 | Incomplete zeroization; PKCS#8 strings in JS | ◐ | Backup v2 payload is binary (private keys never become JS strings) and buffers are wiped; PRF/recovery/ECDH bytes wiped after use. JS cannot wipe strings or GC copies, so this is best effort. Test: code review |
+| M-5/M-6 | No forward secrecy (manual rotation only); recovery bundle lacks cipherSuite/schema validation + restore UI | ◐ | Recovery bundle v2 (framed AAD) with strict schema/suite/key-length/duplicate validation. No restore UI: re-inserting envelopes for a locked-out steward needs a new server endpoint. Forward secrecy stays manual (rotation prompts added); a ratchet is out of scope. Test: `M-6 space recovery bundle validation` |
+| M-7 | `${spaceId}:snapshot` shared across users; poisoned `dbPromise` | ✓ | Per-user cache keys for snapshot/summary/envelopes/space list; full cache wipe on 401 and sign-out; failed IndexedDB open no longer poisons the cache. Test: `M-7 IndexedDbKeyCache` (fake-indexeddb) |
+| M-8 | `syz-last-visit-*` survives sign-out; idle timer vs OS sleep; no cross-tab lock; invite token in URL path | ✓ | `syz-last-visit-*` wiped on sign-out; idle lock uses wall-clock time and re-checks on focus/visibility; BroadcastChannel locks/signs out all tabs; invite links are `/join/#token` (fragment never sent to the server), token moved to sessionStorage and URL scrubbed. Test: e2e invite check (`/join/` cleanup) |
+| M-9 | Safety codes ~79.7-bit, single SHA-256, SPKI not validated | ✓ | Safety codes v2: SPKI validated as P-256, 2,048 iterations of SHA-512, 30 digits per party (≈2^110 work for a matching substitute vs ≈2^79.7 before), mutual code 60 digits. Test: `M-9 safety codes v2` |
+| M-10 | `secret-guard.ts` O(N²) ReDoS; misses recovery key / modern token formats | ✓ | Bounded, linear-time patterns; adds Syz recovery keys, sk-proj/sk-ant, github_pat, Stripe, Slack, Google, GitLab, JWT, PGP/OpenSSH blocks, user:pass URLs. Test: `web/test/secret-guard.test.ts` (incl. adversarial timing) |
+| L-1 | uint32 % 10000 modulo bias (negligible) | ✓ | 40-bit chunks mod 10^5 (bias < 10^-7). Test: `M-9 safety codes v2` |
+| L-2 | `padPayload` no MAX cap; random trailing pad bytes | ✓ | Zero padding, 16 MiB plaintext cap on pad and unpad. Test: `I-3 / L-2 padding` |
+| L-3 | `ScopeKeyring.setKey` no epoch/algorithm validation, silent overwrite | ✓ | `setKey` checks integer epoch ≥ 1, AES-256-GCM encrypt/decrypt, and refuses a different key for an existing epoch. Test: `L-3 keyring validation` |
+| L-4 | `signOut` awaits logout before `clearVolatileKeys`; P1363 + tagLength docs; compareBytes not constant-time | ✓ | Sign-out wipes keys before awaiting logout; `tagLength: 128` explicit; P1363 documented; `constantTimeEqual` for key comparisons (`compareBytes` documented as sort-only). Test: crypto suites |
+| I-1 | Multi-writer AES-GCM 2^32 random-nonce bound | ✗ | Informational. Random 96-bit IVs: collision probability after n messages per key ≈ n²/2^97; NIST SP 800-38D caps random-IV use at 2^32 messages per key. Each epoch rotation resets the count; no change needed at Syz scale |
+| I-2 | Web-delivered E2EE trust model; PWA autoUpdate | ✗ | Informational: a web-delivered client is only as trustworthy as the server that serves it. Documented; PWA update prompt left to UI work |
+| I-3 | Crypto test gaps (IndexedDbKeyCache, padPayload, delimiter injection, tampered envelopes, empty IKM, recovery bundle, secret-guard) | ✓ | 15 new crypto tests (padding, framing/delimiter injection, scope/context AAD, legacy v1 dual-read, tampered/truncated envelopes, short IKM, backups v2, keyring, recovery bundle, safety codes, IndexedDbKeyCache) + secret-guard tests |

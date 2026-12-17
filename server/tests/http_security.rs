@@ -971,7 +971,8 @@ async fn l8_revoked_member_can_claim_a_fresh_invite() {
         .execute(&c.admin)
         .await
         .unwrap();
-    let token_sha = Sha256::digest(b"fresh-invite").to_vec();
+    // Unique per run so the test can be re-run against the same database.
+    let token_sha = Sha256::digest(format!("fresh-invite-{}", Uuid::new_v4()).as_bytes()).to_vec();
     sqlx::query(
         "INSERT INTO invites (space_id, token_sha256, role, created_by, expires_at, key_epoch, label_ct) VALUES ($1, $2, 'member', $3, now() + interval '1 day', 1, $4)",
     )
@@ -1417,4 +1418,190 @@ async fn m14_visibility_change_must_reencrypt_trashed_children_and_check_version
             .await
             .unwrap();
     assert!(epochs_ok, "trashed method re-encrypted too");
+}
+
+// ---------------------------------------------------------------- H1 / H7 / H10 / M7
+
+async fn space_envelope(admin: &PgPool, space: Uuid, epoch: i32, recipient: Uuid) {
+    sqlx::query(
+        "INSERT INTO key_envelopes (space_id, scope_type, scope_id, key_epoch, recipient_membership_id, wrapped_key, wrapped_by_membership_id, signature) VALUES ($1, 'space', $1, $2, $3, $4, $3, $5)",
+    )
+    .bind(space)
+    .bind(epoch)
+    .bind(recipient)
+    .bind(vec![1u8; 80])
+    .bind(vec![2u8; 64])
+    .execute(admin)
+    .await
+    .unwrap();
+}
+
+async fn envelope_epochs(admin: &PgPool, space: Uuid, recipient: Uuid) -> Vec<i32> {
+    sqlx::query_scalar(
+        "SELECT key_epoch FROM key_envelopes WHERE space_id = $1 AND scope_type = 'space' AND recipient_membership_id = $2 ORDER BY key_epoch",
+    )
+    .bind(space)
+    .bind(recipient)
+    .fetch_all(admin)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn h1_prune_keeps_epochs_still_used_by_trashed_rows() {
+    let c = ctx_or_skip!(ctx().await);
+    let s = two_member_space(&c).await;
+    sqlx::query("UPDATE spaces SET current_key_epoch = 2 WHERE id = $1")
+        .bind(s.id)
+        .execute(&c.admin)
+        .await
+        .unwrap();
+    space_envelope(&c.admin, s.id, 1, s.alice_mem).await;
+    space_envelope(&c.admin, s.id, 2, s.alice_mem).await;
+    // Every other epoch-1 row moves to epoch 2, except one trashed goal.
+    for table in ["space_memberships", "circles"] {
+        sqlx::query(&format!(
+            "UPDATE {table} SET key_epoch = 2 WHERE space_id = $1"
+        ))
+        .bind(s.id)
+        .execute(&c.admin)
+        .await
+        .unwrap();
+    }
+    let trashed = goal(&c.admin, s.id, "space", None, s.alice_mem).await;
+    sqlx::query("UPDATE goals SET deleted_at = now() WHERE id = $1")
+        .bind(trashed)
+        .execute(&c.admin)
+        .await
+        .unwrap();
+
+    let uri = format!("/api/v1/spaces/{}/keys/reencrypt-space", s.id);
+    let body = json!({ "key_epoch": 2, "payload_ct_b64": ct(), "prune_unused_epochs": true });
+    let (st, _, _) = send(
+        &c.app,
+        Method::POST,
+        &uri,
+        Some(&s.alice_cookie),
+        Some(body.clone()),
+        &[],
+    )
+    .await;
+    assert!(st.is_success(), "reencrypt failed: {st}");
+    assert_eq!(
+        envelope_epochs(&c.admin, s.id, s.alice_mem).await,
+        vec![1, 2],
+        "epoch 1 is still needed to read the trashed goal"
+    );
+
+    sqlx::query("DELETE FROM goals WHERE id = $1")
+        .bind(trashed)
+        .execute(&c.admin)
+        .await
+        .unwrap();
+    let (st, _, _) = send(
+        &c.app,
+        Method::POST,
+        &uri,
+        Some(&s.alice_cookie),
+        Some(body),
+        &[],
+    )
+    .await;
+    assert!(st.is_success());
+    assert_eq!(envelope_epochs(&c.admin, s.id, s.alice_mem).await, vec![2]);
+}
+
+#[tokio::test]
+async fn h7_shredding_goal_with_local_resources_succeeds_and_needs_creator_or_steward() {
+    let c = ctx_or_skip!(ctx().await);
+    let s = two_member_space(&c).await;
+    let g = goal(&c.admin, s.id, "space", None, s.alice_mem).await;
+    let r = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO resources (id, space_id, scope_goal_id, is_shared, payload_scope, payload_scope_id, kind, status, key_epoch, payload_ct) VALUES ($1, $2, $3, false, 'space', $2, 'reusable_tool', 'available', 1, $4)",
+    )
+    .bind(r)
+    .bind(s.id)
+    .bind(g)
+    .bind(vec![4u8; 32])
+    .execute(&c.admin)
+    .await
+    .unwrap();
+
+    let uri = format!("/api/v1/spaces/{}/goals/{g}/shred", s.id);
+    let (st, _, _) = send(&c.app, Method::DELETE, &uri, Some(&s.bob_cookie), None, &[]).await;
+    assert_eq!(
+        st,
+        StatusCode::FORBIDDEN,
+        "a plain member who did not create it cannot shred"
+    );
+    let (st, _, _) = send(
+        &c.app,
+        Method::DELETE,
+        &uri,
+        Some(&s.alice_cookie),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::NO_CONTENT,
+        "shred with a local resource must not 500"
+    );
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM resources WHERE id = $1")
+        .bind(r)
+        .fetch_one(&c.admin)
+        .await
+        .unwrap();
+    assert_eq!(left, 0, "local resource is removed with its goal");
+}
+
+#[tokio::test]
+async fn h10_m7_nullable_fields_clear_and_bad_references_are_not_500() {
+    let c = ctx_or_skip!(ctx().await);
+    let s = two_member_space(&c).await;
+    let r = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO resources (id, space_id, is_shared, payload_scope, payload_scope_id, kind, status, custodian_membership_id, key_epoch, payload_ct) VALUES ($1, $2, true, 'space', $2, 'reusable_tool', 'available', $3, 1, $4)",
+    )
+    .bind(r)
+    .bind(s.id)
+    .bind(s.bob_mem)
+    .bind(vec![4u8; 32])
+    .execute(&c.admin)
+    .await
+    .unwrap();
+    let uri = format!("/api/v1/spaces/{}/resources/{r}", s.id);
+
+    // M7/H13: a custodian that is not an active member is a client error, never a 500.
+    let (st, _, _) = send(
+        &c.app,
+        Method::PATCH,
+        &uri,
+        Some(&s.alice_cookie),
+        Some(json!({ "expected_version": 1, "custodian_membership_id": Uuid::new_v4() })),
+        &[],
+    )
+    .await;
+    assert!(st.is_client_error(), "unknown custodian gave {st}");
+
+    // H10: explicit null clears the field; absence keeps it.
+    let (st, _, _) = send(
+        &c.app,
+        Method::PATCH,
+        &uri,
+        Some(&s.alice_cookie),
+        Some(json!({ "expected_version": 1, "custodian_membership_id": null })),
+        &[],
+    )
+    .await;
+    assert!(st.is_success(), "clearing custodian failed: {st}");
+    let custodian: Option<Uuid> =
+        sqlx::query_scalar("SELECT custodian_membership_id FROM resources WHERE id = $1")
+            .bind(r)
+            .fetch_one(&c.admin)
+            .await
+            .unwrap();
+    assert_eq!(custodian, None);
 }
