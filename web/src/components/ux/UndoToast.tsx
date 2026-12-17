@@ -29,7 +29,7 @@ export function UndoToast({
   return (
     <div
       role="status"
-      className="fixed bottom-4 left-1/2 z-50 flex -translate-x-1/2 items-center gap-3 rounded-xl border border-syz-cyan/50 bg-syz-surface px-4 py-2.5 text-xs shadow-xl"
+      className="fixed bottom-4 left-1/2 z-50 flex w-[calc(100%-2rem)] max-w-md -translate-x-1/2 items-center justify-between gap-3 rounded-xl border border-syz-cyan/50 bg-syz-surface px-4 py-2.5 text-xs shadow-xl"
     >
       <div>
         <span>{action.label}</span>

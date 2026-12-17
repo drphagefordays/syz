@@ -13,12 +13,34 @@ export interface ParsedDraftTriad {
 export function parseNotesToDraftTriad(raw: string): ParsedDraftTriad {
   const lines = raw
     .split(/\r?\n/)
-    .map((l) => l.replace(/^\s*[-*•]\s*/, "").trim())
+    .map((l) =>
+      l
+        .replace(/^\s*(?:(?:\d+[.)]|[-*•]|\[[ xX]\])\s*)+/, "")
+        .trim()
+    )
     .filter((l) => l.length > 0);
 
   let goalTitle = "";
   const methods: string[] = [];
+  const seenMethods = new Set<string>();
   const resources: string[] = [];
+  const seenResources = new Set<string>();
+
+  const pushMethod = (val: string) => {
+    const cleaned = val.trim();
+    const key = cleaned.toLowerCase();
+    if (!cleaned || seenMethods.has(key)) return;
+    seenMethods.add(key);
+    methods.push(cleaned);
+  };
+
+  const pushResource = (val: string) => {
+    const cleaned = val.trim();
+    const key = cleaned.toLowerCase();
+    if (!cleaned || seenResources.has(key)) return;
+    seenResources.add(key);
+    resources.push(cleaned);
+  };
 
   for (const line of lines) {
     const toMatch = line.match(/^to\s*:\s*(.+)$/i);
@@ -28,19 +50,18 @@ export function parseNotesToDraftTriad(raw: string): ParsedDraftTriad {
     }
     const byMatch = line.match(/^by\s*:\s*(.+)$/i);
     if (byMatch?.[1]) {
-      methods.push(byMatch[1].trim());
+      pushMethod(byMatch[1]);
       continue;
     }
     const usingMatch = line.match(/^(?:using|need|needs|tool)\s*:\s*(.+)$/i);
     if (usingMatch?.[1]) {
       for (const part of usingMatch[1].split(/[,;·]/)) {
-        const cleaned = part.trim();
-        if (cleaned) resources.push(cleaned);
+        pushResource(part);
       }
       continue;
     }
     if (!goalTitle) goalTitle = line;
-    else methods.push(line);
+    else pushMethod(line);
   }
 
   return { goalTitle, methods, resources };

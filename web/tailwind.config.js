@@ -10,6 +10,7 @@ export default {
           surface: "rgb(var(--syz-surface-rgb) / <alpha-value>)",
           surface2: "rgb(var(--syz-surface-2-rgb) / <alpha-value>)",
           border: "rgb(var(--syz-border-rgb) / <alpha-value>)",
+          "border-strong": "rgb(var(--syz-border-strong-rgb) / <alpha-value>)",
           text: "rgb(var(--syz-text-rgb) / <alpha-value>)",
           muted: "rgb(var(--syz-muted-rgb) / <alpha-value>)",
           cyan: "rgb(var(--syz-cyan-rgb) / <alpha-value>)",

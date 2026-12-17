@@ -9,17 +9,34 @@ export function readInitialTheme(): SyzTheme {
   } catch {
     // Ignore storage restriction (e.g. private browsing)
   }
+  if (typeof window !== "undefined" && window.matchMedia?.("(prefers-color-scheme: light)").matches) {
+    return "light";
+  }
   return "dark";
 }
 
-export function applyTheme(theme: SyzTheme): void {
+let suppressTimer: number | null = null;
+
+export function applyTheme(theme: SyzTheme, suppressTransitions = false): void {
   const root = document.documentElement;
+  if (suppressTransitions) {
+    root.classList.add("theme-switching");
+    if (suppressTimer !== null) window.clearTimeout(suppressTimer);
+  }
   if (theme === "dark") {
     root.classList.add("dark");
     document.body.classList.add("syz-cosmos");
   } else {
     root.classList.remove("dark");
     document.body.classList.remove("syz-cosmos");
+  }
+  if (suppressTransitions) {
+    // Force reflow so the new theme paints before re-enabling transitions.
+    void root.offsetHeight;
+    suppressTimer = window.setTimeout(() => {
+      root.classList.remove("theme-switching");
+      suppressTimer = null;
+    }, 80);
   }
   const meta = document.querySelector('meta[name="theme-color"]');
   if (meta) {

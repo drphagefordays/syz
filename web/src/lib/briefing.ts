@@ -13,8 +13,8 @@ export interface BriefingItem {
 
 /**
  * Formats a compact plain-text briefing for pasting into Signal or WhatsApp.
- * Strictly excludes `restricted` circle items by default so sensitive operations
- * never leak onto an external chat or cloud-synced OS clipboard silently.
+ * Strictly excludes `circle` and `restricted` items by default so circle-encrypted
+ * or sensitive operations never leak onto an external chat or clipboard silently.
  */
 export function formatPlainTextBriefing(params: {
   spaceName: string;
@@ -24,7 +24,7 @@ export function formatPlainTextBriefing(params: {
   includeRestricted?: boolean;
 }): string {
   const allowed = params.items.filter(
-    (i) => params.includeRestricted || i.visibility !== "restricted"
+    (i) => params.includeRestricted || i.visibility === "space"
   );
   const readyGaps = allowed.filter((i) => i.readiness === "ready" && i.isGap);
   const blockers = allowed.filter((i) => i.readiness !== "ready");
@@ -39,7 +39,12 @@ export function formatPlainTextBriefing(params: {
       if (item.estimatedMinutes) meta.push(`~${item.estimatedMinutes}m`);
       if (item.accessTags.length > 0) meta.push(item.accessTags.join(", "));
       const suffix = meta.length > 0 ? ` (${meta.join(" · ")})` : "";
-      const trail = item.breadcrumb.length > 1 ? ` [${item.breadcrumb.join(" -> ")}]` : "";
+      const trail =
+        item.breadcrumb.length > 1
+          ? ` [${item.breadcrumb.join(" -> ")}]`
+          : item.goalTitle
+            ? ` [${item.goalTitle}]`
+            : "";
       lines.push(`- ${item.methodTitle}${suffix}${trail}`);
       lines.push(`  ${params.originUrl}/spaces/${params.spaceId}?goal=${item.goalId}`);
     }
@@ -58,6 +63,9 @@ export function formatPlainTextBriefing(params: {
             ? "blocked upstream"
             : "needs inputs";
       lines.push(`- [${label}] ${b.goalTitle}`);
+    }
+    if (blockers.length > 8) {
+      lines.push(`...and ${blockers.length - 8} more`);
     }
   }
 
